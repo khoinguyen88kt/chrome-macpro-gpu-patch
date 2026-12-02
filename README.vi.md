@@ -378,6 +378,7 @@ Xin gửi lời cảm ơn chân thành đến các thành viên cộng đồng �
 
 - **[@wolffcatskyy](https://github.com/wolffcatskyy)** — Nhận diện & báo cáo Chromium milestone, phân tích lịch sử milestone, tài liệu Các Đánh đổi Đã biết (Known Tradeoffs) và phản biện kiến trúc.
 - **[@Kayn2106](https://github.com/Kayn2106)** — Đề xuất hỗ trợ Helium Browser, thử nghiệm thực tế trên MacBook Pro 11,4 và kiểm chứng lỗi.
+- **[@duyn1412](https://github.com/duyn1412)** — Hỗ trợ Figma Desktop (Electron 44 / Chromium M152), launcher C native (`figma_main.c`) tương thích Keychain & N-API, và thử nghiệm thực tế trên iMac 14,2 (NVIDIA GeForce GTX 775M 2GB).
 
 ---
 

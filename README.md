@@ -392,6 +392,7 @@ A huge thank you to the community members who have contributed code, documentati
 
 - **[@wolffcatskyy](https://github.com/wolffcatskyy)** — Chromium milestone detection & reporting, milestone history analysis, Known Tradeoffs documentation, and architectural reviews.
 - **[@Kayn2106](https://github.com/Kayn2106)** — Helium browser support request, real-world MacBook Pro 11,4 testing, and bug verification.
+- **[@duyn1412](https://github.com/duyn1412)** — Figma Desktop (Electron 44 / Chromium M152) support, native C launcher (`figma_main.c`) for Keychain & N-API compatibility, and real-world iMac 14,2 (NVIDIA GeForce GTX 775M 2GB) testing.
 
 ---
 
