@@ -111,6 +111,7 @@ def main():
   python3 patch.py coccoc           # Patch CocCoc only
   python3 patch.py vivaldi          # Patch Vivaldi only
   python3 patch.py vscode           # Patch Visual Studio Code (opt-in)
+  python3 patch.py figma            # Patch Figma Desktop (opt-in)
   python3 patch.py vscode --update-app # Update VS Code to latest release and re-patch
   python3 patch.py --list           # List supported browsers and opt-in apps
   python3 patch.py --check all      # Check patch status for all browsers
