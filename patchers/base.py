@@ -285,7 +285,7 @@ class BaseBrowserPatcher:
     def check_write_permissions(self, version):
         """Pre-flight check ensuring the target app bundle is writable before creating backups or mutating files."""
         ver_dir = self.get_ver_dir(version)
-        paths_to_check = [
+        dir_paths = [
             self.app_path,
             os.path.join(self.app_path, "Contents"),
             os.path.join(self.app_path, "Contents/MacOS"),
@@ -293,9 +293,20 @@ class BaseBrowserPatcher:
             self.versions_dir,
             ver_dir,
             os.path.join(ver_dir, "Libraries"),
+        ]
+        # Framework binary and launcher are replaced atomically via os.replace() in their parent dir,
+        # so an existing root-owned hardlink (e.g. from GoogleUpdater) only requires a writable parent dir.
+        atomic_files = [
             self.get_framework_bin(version),
             self.get_launcher_dst(),
         ]
+        paths_to_check = list(dir_paths)
+        for f in atomic_files:
+            parent = os.path.dirname(f)
+            if os.path.exists(f) and not os.access(f, os.W_OK) and os.access(parent, os.W_OK):
+                continue
+            paths_to_check.append(f)
+
         for p in paths_to_check:
             if os.path.exists(p) and not os.access(p, os.W_OK):
                 try:
@@ -592,7 +603,13 @@ class BaseBrowserPatcher:
 
         print(f"[*] Compiling native C launcher for {self.name}...")
         tmp_launcher = launcher_dst + ".new"
-        res = run(f'clang -O2 "{launcher_src_path}" -o "{tmp_launcher}"')
+        cmd = ["clang", "-O2", launcher_src_path, "-o", tmp_launcher]
+        if self.launcher_src == "launcher_main.c":
+            cmd.extend([
+                f'-DFRAMEWORK_NAME="{self.framework_name}"',
+                f'-DFRAMEWORK_BIN="{self.framework_binary_name}"',
+            ])
+        res = run(cmd)
         if res.returncode == 0:
             os.replace(tmp_launcher, launcher_dst)
             print(f"[+] {self.name} launcher installed successfully!")
