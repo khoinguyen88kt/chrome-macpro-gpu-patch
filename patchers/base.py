@@ -903,6 +903,51 @@ class BaseBrowserPatcher:
         except Exception as e:
             return "ERROR", str(e)
 
+    def _bundle_snapshot(self):
+        """Returns (entry_count, total_size, max_mtime_ns) for files/dirs inside self.app_path."""
+        count = 0
+        total_size = 0
+        max_mtime = 0
+        for root, dirs, files in os.walk(self.app_path, followlinks=False):
+            for name in dirs + files:
+                count += 1
+                p = os.path.join(root, name)
+                try:
+                    st = os.lstat(p)
+                    total_size += st.st_size
+                    if st.st_mtime_ns > max_mtime:
+                        max_mtime = st.st_mtime_ns
+                except OSError:
+                    pass
+        return count, total_size, max_mtime
+
+    def _wait_for_bundle_stable(self, poll_interval=1.5, stable_checks=2, max_wait=120):
+        """Waits until the .app bundle stops changing (e.g. Finder copy from DMG or updater swap).
+
+        Returns True once stable, or False if the bundle disappeared or kept mutating past max_wait.
+        """
+        deadline = time.monotonic() + max_wait
+        prev = self._bundle_snapshot()
+        stable = 0
+        warned = False
+        while stable < stable_checks:
+            if time.monotonic() >= deadline:
+                print(f"[*] {self.name} bundle is still changing after {max_wait}s; skipping this run safely.")
+                return False
+            time.sleep(poll_interval)
+            if not os.path.exists(self.app_path):
+                return False
+            curr = self._bundle_snapshot()
+            if curr == prev and curr[0] > 0:
+                stable += 1
+            else:
+                if not warned:
+                    print(f"[*] {self.name} bundle is actively being copied or updated; waiting for completion...")
+                    warned = True
+                prev = curr
+                stable = 0
+        return True
+
     def run_patch(self, auto=False, notify_user=False, check_only=False, restore_mode=False, force=False, test_gpu=False, fix_permissions=False, auto_yes=False):
         if not self.is_installed():
             print(f"[-] {self.name} is not installed at {self.app_path}.")
@@ -917,8 +962,9 @@ class BaseBrowserPatcher:
             return 0 if ok else 1
 
         if auto and not check_only and not restore_mode and not test_gpu:
-            # Allow background updaters a moment to finish swapping Current symlink / files
-            time.sleep(3)
+            # Wait for Finder DMG copies or background updaters to finish before inspecting/modifying
+            if not self._wait_for_bundle_stable():
+                return 0
 
         current_ver = self.get_current_version()
         if not current_ver:
