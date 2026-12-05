@@ -31,9 +31,7 @@ What `uninstall.sh` does:
 1. Stops and removes the background auto-patch LaunchAgent (`io.github.chrome-macpro-gpu-patch.plist`) and runner script so apps are not re-patched.
 2. Restores all patched browsers and opt-in apps (VS Code, Figma, etc.) from their backups.
 3. Optionally removes logs, per-app backup directories (`~/.chrome_macpro_backups`, `~/.coccoc_macpro_backups`, etc.), and the `LocalCodeSigner` certificate (`-y` for non-interactive mode, `--keep-backups` to keep backups, `--remove-cert` to also delete `LocalCodeSigner`).
-
-> [!NOTE]
-> `uninstall.sh` / `--restore` re-signs restored apps locally with `LocalCodeSigner` (`TeamIdentifier=not set`), which may trigger a one-time Keychain prompt per update. To restore official vendor signatures (e.g., Google LLC `EQHXZ8M8AV`), reinstall the browser from its official `.dmg` over `/Applications/`.
+4. **Download & reinstall the latest browser `.dmg` over `/Applications/` (Replace):** `uninstall.sh` / `--restore` re-signs restored apps locally with `LocalCodeSigner` (`TeamIdentifier=not set`), which can still trigger Keychain prompts on updates. Downloading the latest official `.dmg` and dragging it over `/Applications/` (choosing **Replace**) restores the official vendor signature (e.g., Google LLC `EQHXZ8M8AV`) cleanly without losing your profiles, bookmarks, or extensions.
 
 ---
 
