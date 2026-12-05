@@ -17,7 +17,11 @@
 ## ⚠️ Gỡ Bỏ Bản Vá & Khôi Phục Trình Duyệt Gốc
 
 > [!IMPORTANT]
-> **Các bản OpenCore Legacy Patcher (OCLP) post-install root patch mới** hiện đã tự sửa được lỗi GPU trên Chromium cho nhiều dòng Mac Metal 1 đời cũ (bao gồm Mac Pro 6,1 trên macOS Sequoia / Tahoe). Nếu bản root patch trên máy bạn đã hỗ trợ sẵn GPU cho Chromium, bạn có thể gỡ sạch tool này và khôi phục lại toàn bộ trình duyệt/ứng dụng bằng script có sẵn:
+> **Các bản OpenCore Legacy Patcher (OCLP 3.0.0+) post-install root patch mới** hiện đã tự sửa được lỗi GPU trên Chromium cho nhiều dòng Mac Metal 1 đời cũ (bao gồm Mac Pro 6,1 trên macOS Sequoia / Tahoe). Nếu bản root patch trên máy bạn đã hỗ trợ sẵn GPU cho Chromium, bạn có thể gỡ sạch tool này và khôi phục lại toàn bộ trình duyệt/ứng dụng bằng script có sẵn:
+
+<p align="center">
+  <img src="docs/images/oclp_3_0_0_root_patch.jpg" alt="OpenCore Legacy Patcher 3.0.0 Post-Install Root Patch" width="70%">
+</p>
 
 ```bash
 ./uninstall.sh

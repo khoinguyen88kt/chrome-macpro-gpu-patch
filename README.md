@@ -17,7 +17,11 @@
 ## ⚠️ Uninstalling & Reverting to Stock Browsers
 
 > [!IMPORTANT]
-> **Newer OpenCore Legacy Patcher (OCLP) post-install root patches** now natively fix Chromium GPU acceleration on many legacy Metal 1 Macs (including Mac Pro 6,1 on macOS Sequoia / Tahoe). If your system's root patch already handles Chromium GPU hardware acceleration natively, you can cleanly remove this patcher and restore all browsers/apps using the included uninstaller:
+> **Newer OpenCore Legacy Patcher (OCLP 3.0.0+) post-install root patches** now natively fix Chromium GPU acceleration on many legacy Metal 1 Macs (including Mac Pro 6,1 on macOS Sequoia / Tahoe). If your system's root patch already handles Chromium GPU hardware acceleration natively, you can cleanly remove this patcher and restore all browsers/apps using the included uninstaller:
+
+<p align="center">
+  <img src="docs/images/oclp_3_0_0_root_patch.jpg" alt="OpenCore Legacy Patcher 3.0.0 Post-Install Root Patch" width="70%">
+</p>
 
 ```bash
 ./uninstall.sh
