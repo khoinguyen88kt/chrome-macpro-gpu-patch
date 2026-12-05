@@ -14,6 +14,25 @@
 
 ---
 
+## ⚠️ Gỡ Bỏ Bản Vá & Khôi Phục Trình Duyệt Gốc
+
+> [!IMPORTANT]
+> **Các bản OpenCore Legacy Patcher (OCLP) post-install root patch mới** hiện đã tự sửa được lỗi GPU trên Chromium cho nhiều dòng Mac Metal 1 đời cũ (bao gồm Mac Pro 6,1 trên macOS Sequoia / Tahoe). Nếu bản root patch trên máy bạn đã hỗ trợ sẵn GPU cho Chromium, bạn có thể gỡ sạch tool này và khôi phục lại toàn bộ trình duyệt/ứng dụng bằng script có sẵn:
+
+```bash
+./uninstall.sh
+```
+
+Script `uninstall.sh` sẽ tự động thực hiện:
+1. Dừng và gỡ bỏ dịch vụ chạy nền (`io.github.chrome-macpro-gpu-patch.plist`) cùng runner script để tránh tự động vá lại trong lúc khôi phục.
+2. Khôi phục tất cả trình duyệt và ứng dụng opt-in (VS Code, Figma, ...) đã vá về nguyên bản từ thư mục backup.
+3. Tùy chọn dọn file log, các thư mục backup (`~/.chrome_macpro_backups`, `~/.coccoc_macpro_backups`, ...) và chứng chỉ `LocalCodeSigner` (hỗ trợ `-y` để chạy tự động, `--keep-backups` để giữ lại backup, `--remove-cert` để xóa luôn cert `LocalCodeSigner`).
+
+> [!NOTE]
+> `uninstall.sh` / `--restore` ký lại ứng dụng bằng chứng chỉ nội bộ `LocalCodeSigner` (`TeamIdentifier=not set`), nên macOS có thể hỏi mật khẩu Keychain 1 lần mỗi khi cập nhật. Để khôi phục 100% chữ ký gốc chính chủ từ nhà phát hành (ví dụ Google LLC `EQHXZ8M8AV`), bạn chỉ cần cài đè lại file `.dmg` chính thức vào `/Applications/`.
+
+---
+
 ## 📖 Giới thiệu
 
 Trong khoảng từ **Chromium 129 đến 152**, Google đã từng bước chuyển macOS sang Metal và cuối cùng loại bỏ hoàn toàn backend ANGLE OpenGL:

@@ -14,6 +14,25 @@
 
 ---
 
+## ⚠️ Uninstalling & Reverting to Stock Browsers
+
+> [!IMPORTANT]
+> **Newer OpenCore Legacy Patcher (OCLP) post-install root patches** now natively fix Chromium GPU acceleration on many legacy Metal 1 Macs (including Mac Pro 6,1 on macOS Sequoia / Tahoe). If your system's root patch already handles Chromium GPU hardware acceleration natively, you can cleanly remove this patcher and restore all browsers/apps using the included uninstaller:
+
+```bash
+./uninstall.sh
+```
+
+What `uninstall.sh` does:
+1. Stops and removes the background auto-patch LaunchAgent (`io.github.chrome-macpro-gpu-patch.plist`) and runner script so apps are not re-patched.
+2. Restores all patched browsers and opt-in apps (VS Code, Figma, etc.) from their backups.
+3. Optionally removes logs, per-app backup directories (`~/.chrome_macpro_backups`, `~/.coccoc_macpro_backups`, etc.), and the `LocalCodeSigner` certificate (`-y` for non-interactive mode, `--keep-backups` to keep backups, `--remove-cert` to also delete `LocalCodeSigner`).
+
+> [!NOTE]
+> `uninstall.sh` / `--restore` re-signs restored apps locally with `LocalCodeSigner` (`TeamIdentifier=not set`), which may trigger a one-time Keychain prompt per update. To restore official vendor signatures (e.g., Google LLC `EQHXZ8M8AV`), reinstall the browser from its official `.dmg` over `/Applications/`.
+
+---
+
 ## 📖 Overview
 
 Across **Chromium 129–152**, Google progressively moved macOS onto Metal and ultimately removed the ANGLE OpenGL backend entirely:
