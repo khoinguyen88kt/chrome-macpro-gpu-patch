@@ -14,28 +14,10 @@
 
 ---
 
-## ⚠️ Gỡ Bỏ Bản Vá & Khôi Phục Trình Duyệt Gốc
-
-> [!IMPORTANT]
-> **Các bản OpenCore Legacy Patcher (OCLP 3.0.0+) post-install root patch mới** hiện đã tự sửa được lỗi GPU trên Chromium cho nhiều dòng Mac Metal 1 đời cũ (bao gồm Mac Pro 6,1 trên macOS Sequoia / Tahoe). Nếu bản root patch trên máy bạn đã hỗ trợ sẵn GPU cho Chromium, bạn có thể gỡ sạch tool này và khôi phục lại toàn bộ trình duyệt/ứng dụng bằng script có sẵn:
-
-<p align="center">
-  <img src="docs/images/oclp_3_0_0_root_patch.jpg" alt="OpenCore Legacy Patcher 3.0.0 Post-Install Root Patch" width="70%">
-</p>
-
-```bash
-./uninstall.sh
-```
-
-Script `uninstall.sh` sẽ tự động thực hiện:
-1. Dừng và gỡ bỏ dịch vụ chạy nền (`io.github.chrome-macpro-gpu-patch.plist`) cùng runner script để tránh tự động vá lại trong lúc khôi phục.
-2. Khôi phục tất cả trình duyệt và ứng dụng opt-in (VS Code, Figma, ...) đã vá về nguyên bản từ thư mục backup.
-3. Tùy chọn dọn file log, các thư mục backup (`~/.chrome_macpro_backups`, `~/.coccoc_macpro_backups`, ...) và chứng chỉ `LocalCodeSigner` (hỗ trợ `-y` để chạy tự động, `--keep-backups` để giữ lại backup, `--remove-cert` để xóa luôn cert `LocalCodeSigner`).
-4. **Tải bản mới nhất từ trang chủ trình duyệt (`.dmg`) và cài đè vào `/Applications/` (chọn Replace):** Do `uninstall.sh` / `--restore` vẫn ký lại ứng dụng bằng chứng chỉ nội bộ `LocalCodeSigner` (`TeamIdentifier=not set`), macOS có thể hỏi mật khẩu Keychain khi ứng dụng cập nhật. Sau khi chạy `uninstall.sh`, hãy tải bản `.dmg` mới nhất rồi kéo thả cài đè vào `/Applications/` để khôi phục 100% file gốc và chữ ký chính chủ (dữ liệu, bookmark và profile vẫn giữ nguyên).
-
----
-
 ## 📖 Giới thiệu
+
+> [!NOTE]
+> **Đã kiểm chứng trên OpenCore Legacy Patcher (OCLP 3.0.0+) `AMD Legacy GCN` root patch:** Dù bản root patch mới có thể giúp Chromium gốc bật được tăng tốc GPU lúc mới mở, nhưng **vẫn chưa ổn định** và sẽ bị mất/rớt GPU sau khi chạy một thời gian ngắn. Công cụ patch này vẫn cần thiết để duy trì tăng tốc phần cứng GPU ổn định trên các dòng Mac Metal 1 đời cũ.
 
 Trong khoảng từ **Chromium 129 đến 152**, Google đã từng bước chuyển macOS sang Metal và cuối cùng loại bỏ hoàn toàn backend ANGLE OpenGL:
 
@@ -354,9 +336,10 @@ Mọi bản vá đều có thể hoàn tác:
 ```bash
 python3 patch.py --restore all          # trình duyệt
 python3 patch.py vscode --restore       # ứng dụng Electron (mục tiêu opt-in)
+./uninstall.sh                          # gỡ hoàn toàn (tắt LaunchAgent + khôi phục tất cả + dọn backup)
 ```
 
-Trình duyệt được khôi phục từ bản sao lưu theo từng phiên bản; ứng dụng Electron được khôi phục bằng cách đưa `<name>.real` về vị trí cũ. Nếu một bundle vì bất kỳ lý do gì không khởi chạy được, cài đặt lại ứng dụng từ nhà cung cấp luôn là cách khôi phục sạch sẽ — dự án này không thực hiện bất kỳ thay đổi nào ở mức hệ thống.
+Trình duyệt được khôi phục từ bản sao lưu theo từng phiên bản; ứng dụng Electron được khôi phục bằng cách đưa `<name>.real` về vị trí cũ. Lưu ý rằng `--restore` / `uninstall.sh` ký lại app bằng `LocalCodeSigner`; để lấy lại chữ ký chính chủ (tránh hỏi Keychain khi update), hãy tải bản `.dmg` mới nhất cài đè vào `/Applications/` (**Replace**). Nếu một bundle vì bất kỳ lý do gì không khởi chạy được, cài đặt lại ứng dụng từ nhà cung cấp luôn là cách khôi phục sạch sẽ — dự án này không thực hiện bất kỳ thay đổi nào ở mức hệ thống.
 
 ## 📂 Cấu Trúc Thư Mục Repository
 
