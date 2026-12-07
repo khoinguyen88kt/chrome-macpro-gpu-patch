@@ -5,6 +5,7 @@ Restores hardware acceleration (Compositing, WebGL, WebGPU) on modern Chromium b
 """
 import os
 import sys
+import signal
 import argparse
 
 __version__ = "1.7.2"
@@ -14,6 +15,13 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)
 
 from patchers import AVAILABLE_PATCHERS, OPT_IN_PATCHERS, ALL_PATCHERS
+from patchers.base import (
+    acquire_file_lock,
+    read_lock_pid,
+    release_file_lock,
+    get_opt_in_slugs,
+    wait_and_patch_deferred,
+)
 
 def check_for_updates():
     """Checks GitHub for a newer version via built-in curl. Never hangs or blocks."""
@@ -44,11 +52,11 @@ def check_for_updates():
     except Exception:
         pass
 
-def get_installed_patchers():
+def get_installed_patchers(use_spotlight=True):
     """Returns installed browsers only (default 'all' sweep). Excludes opt-in apps."""
     installed = {}
     for slug, patcher_cls in AVAILABLE_PATCHERS.items():
-        p = patcher_cls(repo_root=SCRIPT_DIR)
+        p = patcher_cls(repo_root=SCRIPT_DIR, use_spotlight=use_spotlight)
         if p.is_installed():
             installed[slug] = p
     return installed
@@ -140,7 +148,8 @@ def main():
                         help="Opt-in: inject Camera and Microphone privacy permissions for target browser(s) in macOS TCC database")
     parser.add_argument("--force", action="store_true", help="Force re-applying patch even if already patched")
     parser.add_argument("--auto", action="store_true", help="Background watcher mode (skips if already patched)")
-    parser.add_argument("--notify", action="store_true", help="Send macOS system notification on success")
+    parser.add_argument("--no-wait", action="store_true", help="In --auto mode, do not wait for running browsers to quit")
+    parser.add_argument("--notify", action="store_true", help="Send macOS system notification on patch events")
     parser.add_argument("-y", "--yes", action="store_true", help="Automatically accept confirmation prompts (e.g. background service install)")
 
     args = parser.parse_args()
@@ -153,6 +162,15 @@ def main():
             res = subprocess.run(["git", "-C", SCRIPT_DIR, "pull", "origin", "main"])
             if res.returncode == 0:
                 print("[+] Successfully updated! You are now on the latest version.")
+                installed_runtime = os.path.expanduser("~/.local/share/chrome-macpro-gpu-patch")
+                install_script = os.path.join(SCRIPT_DIR, "install_auto_patch_service.sh")
+                if (
+                    os.path.isdir(installed_runtime)
+                    and os.path.realpath(installed_runtime) != os.path.realpath(SCRIPT_DIR)
+                    and os.path.exists(install_script)
+                ):
+                    print("[*] Syncing updated files to installed LaunchAgent runtime...")
+                    subprocess.run(["bash", install_script])
             else:
                 print("[!] 'git pull' encountered an error. Please check your network or git configuration.")
         else:
@@ -191,60 +209,103 @@ def main():
     target = args.target.lower()
     targets_to_run = []
 
-    if target == "all":
-        if args.update_app:
-            print("[!] Error: --update-app requires specifying a specific application target (e.g. 'python3 patch.py vscode --update-app').")
-            return 1
-        installed = get_installed_patchers()
-        if not installed:
-            print("[!] No supported browsers found installed on this system.")
-            return 1
-        targets_to_run = list(installed.values())
+    auto_lock = None
+    if args.auto and not args.check and not args.test_gpu and not args.restore and not args.fix_permissions:
+        auto_lock = acquire_file_lock("auto.lock", blocking=False, write_pid=True)
+        if auto_lock is None:
+            # Another background watcher is already active (or waiting for a browser to exit).
+            # Nudge it via SIGUSR1 so it immediately rescans any other updated apps.
+            holder_pid = read_lock_pid("auto.lock")
+            if holder_pid and holder_pid != os.getpid() and hasattr(signal, "SIGUSR1"):
+                try:
+                    os.kill(holder_pid, signal.SIGUSR1)
+                except OSError:
+                    pass
+            return 0
 
-        # If in auto background watcher mode, also re-patch opted-in apps if their binary was refreshed by an update
-        if args.auto:
-            for slug, cls in OPT_IN_PATCHERS.items():
-                p = cls(repo_root=SCRIPT_DIR)
-                real_file = getattr(p, "get_executable_real", lambda: "")()
-                if p.is_installed() and (os.path.exists(real_file) or getattr(p, "is_already_patched", lambda: False)()):
-                    targets_to_run.append(p)
-
-    elif target in ALL_PATCHERS:
-        p = ALL_PATCHERS[target](repo_root=SCRIPT_DIR, app_path=args.app_path)
-        if not p.is_installed():
-            print(f"[!] {p.name} is not found at '{p.app_path}'. Use --app-path to specify its location.")
-            return 1
-        if args.update_app:
-            if hasattr(p, "update_app"):
-                return p.update_app()
-            else:
-                print(f"[!] --update-app is not supported for {p.name}.")
+    try:
+        if target == "all":
+            if args.update_app:
+                print("[!] Error: --update-app requires specifying a specific application target (e.g. 'python3 patch.py vscode --update-app').")
                 return 1
-        targets_to_run = [p]
-    else:
-        valid_targets = list(AVAILABLE_PATCHERS.keys()) + [f"{k} (opt-in)" for k in OPT_IN_PATCHERS.keys()]
-        print(f"[!] Unknown target: '{target}'. Available targets: {', '.join(valid_targets)}, all")
-        return 1
+            installed = get_installed_patchers(use_spotlight=not args.auto)
+            targets_to_run = list(installed.values())
 
-    overall_exit_code = 0
-    for patcher in targets_to_run:
-        code = patcher.run_patch(
-            auto=args.auto,
-            notify_user=args.notify,
-            check_only=args.check,
-            restore_mode=args.restore,
-            force=args.force,
-            test_gpu=args.test_gpu,
-            fix_permissions=args.fix_permissions,
-            auto_yes=args.yes
-        )
-        if code != 0:
-            overall_exit_code = code
+            # If in auto background watcher mode, also re-patch opted-in apps if they were previously enabled
+            if args.auto:
+                opt_in_slugs = set(get_opt_in_slugs())
+                for slug, cls in OPT_IN_PATCHERS.items():
+                    p = cls(repo_root=SCRIPT_DIR, use_spotlight=False)
+                    if not p.is_installed():
+                        continue
+                    real_file = getattr(p, "get_executable_real", lambda: "")()
+                    exe_bin = getattr(p, "get_executable_bin", lambda: "")()
+                    is_opted_in = (
+                        slug in opt_in_slugs
+                        or (real_file and os.path.exists(real_file))
+                        or (exe_bin and p.is_launcher_patched(exe_bin))
+                    )
+                    if is_opted_in:
+                        targets_to_run.append(p)
 
-    if overall_exit_code == 0 and not args.check and not args.test_gpu and not args.restore and not args.auto and not args.fix_permissions:
-        check_and_prompt_launchagent(auto_yes=args.yes)
+            if not targets_to_run:
+                if not args.auto:
+                    print("[!] No supported browsers found installed on this system.")
+                    return 1
+                return 0
 
-    return overall_exit_code
+        elif target in ALL_PATCHERS:
+            p = ALL_PATCHERS[target](repo_root=SCRIPT_DIR, app_path=args.app_path)
+            if not p.is_installed():
+                print(f"[!] {p.name} is not found at '{p.app_path}'. Use --app-path to specify its location.")
+                return 1
+            if args.update_app:
+                if hasattr(p, "update_app"):
+                    return p.update_app()
+                else:
+                    print(f"[!] --update-app is not supported for {p.name}.")
+                    return 1
+            targets_to_run = [p]
+        else:
+            valid_targets = list(AVAILABLE_PATCHERS.keys()) + [f"{k} (opt-in)" for k in OPT_IN_PATCHERS.keys()]
+            print(f"[!] Unknown target: '{target}'. Available targets: {', '.join(valid_targets)}, all")
+            return 1
+
+        overall_exit_code = 0
+        for patcher in targets_to_run:
+            code = patcher.run_patch(
+                auto=args.auto,
+                notify_user=args.notify,
+                check_only=args.check,
+                restore_mode=args.restore,
+                force=args.force,
+                test_gpu=args.test_gpu,
+                fix_permissions=args.fix_permissions,
+                auto_yes=args.yes
+            )
+            if code != 0:
+                overall_exit_code = code
+
+        if args.auto and not args.no_wait and not args.check and not args.test_gpu and not args.restore and not args.fix_permissions:
+            deferred = [
+                p for p in targets_to_run
+                if getattr(p, "last_auto_status", None) == "deferred_running"
+            ]
+            if deferred:
+                wait_code = wait_and_patch_deferred(
+                    deferred,
+                    targets_to_run,
+                    notify_user=args.notify,
+                )
+                if wait_code != 0:
+                    overall_exit_code = wait_code
+
+        if overall_exit_code == 0 and not args.check and not args.test_gpu and not args.restore and not args.auto and not args.fix_permissions:
+            check_and_prompt_launchagent(auto_yes=args.yes)
+
+        return overall_exit_code
+    finally:
+        release_file_lock(auto_lock)
 
 if __name__ == "__main__":
     sys.exit(main())

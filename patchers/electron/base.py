@@ -12,7 +12,14 @@ import re
 import shutil
 import plistlib
 import subprocess
-from ..base import BaseBrowserPatcher
+from ..base import (
+    BaseBrowserPatcher,
+    acquire_file_lock,
+    release_file_lock,
+    format_timestamp,
+    notify,
+    record_opt_in_slug,
+)
 
 class BaseElectronPatcher(BaseBrowserPatcher):
     name = "Base Electron App"
@@ -185,9 +192,81 @@ class BaseElectronPatcher(BaseBrowserPatcher):
     def probe_gpu_status(self):
         return "UNSUPPORTED", "Headless WebGL probe is not applicable to Electron apps (verify in-app via Help > Toggle Developer Tools > Console: document.createElement('canvas').getContext('webgl'))"
 
+    def _collect_bundle_fingerprint(self, version):
+        exe_bin = self.get_executable_bin()
+        exe_real = self.get_executable_real()
+        fw_bin = self.get_framework_bin()
+        info_plist = os.path.join(self.app_path, "Contents/Info.plist")
+        return {
+            "fw": self._stat_tuple(fw_bin),
+            "launcher": self._stat_tuple(exe_bin),
+            "exe_real": self._stat_tuple(exe_real),
+            "info": self._stat_tuple(info_plist),
+        }
+
+    def get_running_pids(self, version=None):
+        """Returns active PIDs running inside this Electron .app bundle."""
+        pids = set()
+        if not self.app_path:
+            return pids
+        prefixes = {self.app_path.rstrip("/") + "/"}
+        try:
+            prefixes.add(os.path.realpath(self.app_path).rstrip("/") + "/")
+        except OSError:
+            pass
+        try:
+            res = subprocess.run(["ps", "-axo", "pid,args"], capture_output=True, text=True, timeout=5)
+            if res.returncode != 0:
+                return pids
+            my_pid = str(os.getpid())
+            for line in res.stdout.splitlines():
+                parts = line.strip().split(None, 1)
+                if len(parts) < 2:
+                    continue
+                pid_str, cmdline = parts
+                if pid_str == my_pid or not pid_str.isdigit():
+                    continue
+                if any(cmdline.startswith(pref) for pref in prefixes):
+                    pids.add(int(pid_str))
+        except Exception:
+            pass
+        return pids
+
+    def get_watch_pids(self, version=None):
+        all_pids = self.get_running_pids(version)
+        if not all_pids:
+            return set(), set()
+        exe_bin = self.get_executable_bin()
+        exe_real = self.get_executable_real()
+        main_prefixes = {exe_bin, exe_real}
+        main_pids = set()
+        try:
+            res = subprocess.run(["ps", "-axo", "pid,args"], capture_output=True, text=True, timeout=5)
+            if res.returncode == 0:
+                for line in res.stdout.splitlines():
+                    parts = line.strip().split(None, 1)
+                    if len(parts) < 2 or not parts[0].isdigit():
+                        continue
+                    pid = int(parts[0])
+                    if pid not in all_pids:
+                        continue
+                    cmdline = parts[1]
+                    for mp in main_prefixes:
+                        if mp and (cmdline == mp or cmdline.startswith(mp + " ")):
+                            main_pids.add(pid)
+                            break
+        except Exception:
+            pass
+        return all_pids, (main_pids or all_pids)
+
     def run_patch(self, auto=False, notify_user=False, check_only=False, restore_mode=False, force=False, test_gpu=False, fix_permissions=False, auto_yes=False):
+        self.last_auto_status = None
+        self.last_deferred_version = None
+
         if not self.is_installed():
-            print(f"[-] {self.name} is not installed at {self.app_path}.")
+            if not auto:
+                print(f"[-] {self.name} is not installed at {self.app_path}.")
+            self.last_auto_status = "not_installed"
             return 1
 
         if fix_permissions:
@@ -199,17 +278,35 @@ class BaseElectronPatcher(BaseBrowserPatcher):
             print(f"    (Uses non-invasive wrapper shim preserving original Apple Developer ID & Team ID).")
             return 0
 
+        if auto and not check_only and not restore_mode and not test_gpu and not force:
+            quick_ver = self.get_current_version()
+            if quick_ver and self._is_cached_patched(quick_ver):
+                self.last_auto_status = "cached_ok"
+                return 0
+            if not self._wait_for_bundle_stable():
+                self.last_auto_status = "unstable"
+                return 0
+
         current_ver = self.get_current_version()
         milestone = self.get_chromium_milestone()
         m_str = f" (Chromium M{milestone})" if milestone else ""
 
-        print(f"\n{'='*60}")
-        print(f" [{self.name}] Target: {self.app_path} (v{current_ver}){m_str}")
-        print(f" Type: Electron App (Opt-In Only)")
-        print(f"{'='*60}")
+        if auto:
+            print(f"\n[{format_timestamp()}] " + "=" * 40)
+            print(f" [{self.name}] Target: {self.app_path} (v{current_ver}){m_str}")
+            print(f" Type: Electron App (Opt-In Only)")
+            print("=" * 60)
+        else:
+            print(f"\n{'='*60}")
+            print(f" [{self.name}] Target: {self.app_path} (v{current_ver}){m_str}")
+            print(f" Type: Electron App (Opt-In Only)")
+            print(f"{'='*60}")
 
         if restore_mode:
             ok = self.restore_wrapper()
+            if ok:
+                self._clear_patched_cache()
+                record_opt_in_slug(self.slug, enabled=False)
             return 0 if ok else 1
 
         if test_gpu:
@@ -220,6 +317,7 @@ class BaseElectronPatcher(BaseBrowserPatcher):
         if check_only:
             if self.is_already_patched(current_ver):
                 print(f"[+] {self.name} is ALREADY patched (launcher wrapper active).")
+                self._record_patched_cache(current_ver)
                 return 0
             else:
                 print(f"[-] {self.name} is NOT patched.")
@@ -227,7 +325,55 @@ class BaseElectronPatcher(BaseBrowserPatcher):
 
         if not force and self.is_already_patched(current_ver):
             print(f"[+] {self.name} is ALREADY patched. Nothing to do (use --force to re-apply).")
+            self._record_patched_cache(current_ver)
+            self.clear_notifications()
+            self.last_auto_status = "already_patched"
             return 0
 
-        ok = self.apply_wrapper_patch(milestone)
-        return 0 if ok else 1
+        if auto and self.get_running_pids(current_ver):
+            print(f"[*] {self.name} {current_ver} is currently running. Deferring patch until it quits.")
+            if notify_user or auto:
+                self.notify_once(
+                    "running_skip",
+                    f"{self.name} GPU Patch",
+                    f"{self.name} {current_ver} updated and needs GPU re-patching. Quit {self.name} (Cmd+Q) to apply it automatically.",
+                    version=current_ver,
+                )
+            self.last_auto_status = "deferred_running"
+            self.last_deferred_version = current_ver
+            return 0
+
+        patch_lock = acquire_file_lock("patch.lock", blocking=not auto)
+        if patch_lock is None:
+            print(f"[*] Another patch operation is already in progress. Skipping {self.name} for now.")
+            self.last_auto_status = "busy"
+            return 0
+
+        try:
+            if not force and self.is_already_patched(current_ver):
+                self._record_patched_cache(current_ver)
+                self.clear_notifications()
+                self.last_auto_status = "already_patched"
+                return 0
+
+            ok = self.apply_wrapper_patch(milestone)
+            if ok:
+                self._record_patched_cache(current_ver)
+                self.clear_notifications()
+                record_opt_in_slug(self.slug, enabled=True)
+                self.last_auto_status = "patched"
+                if notify_user or auto:
+                    notify(f"{self.name} GPU Patch", f"{self.name} {current_ver} has been patched for hardware GPU acceleration.")
+                return 0
+            else:
+                self.last_auto_status = "failed"
+                if auto and notify_user:
+                    self.notify_once(
+                        "electron_failed",
+                        f"{self.name} GPU Patch Failed",
+                        f"Could not auto-patch {self.name} {current_ver}. Check chrome_macpro_gpu_patch.log.",
+                        version=current_ver,
+                    )
+                return 1
+        finally:
+            release_file_lock(patch_lock)

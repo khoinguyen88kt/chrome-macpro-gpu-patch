@@ -152,11 +152,14 @@ The patcher automatically checks for updates whenever run. To update:
    * **GPU Process Crash Count**: **0**
 
 ### Step 5: (Recommended) Enable Seamless Auto-Patching on Browser Updates
-Install the background **macOS LaunchAgent** service. Whenever any browser updates in the background, `launchd` kernel file watchers detect the new version, automatically apply the patch, compile the launcher, and re-sign the app **before you click "Relaunch"** *(Note: `python3 patch.py` will also ask to install this service for you automatically)*:
+Install the background **macOS LaunchAgent** service. It copies a self-contained runtime into `~/.local/share/chrome-macpro-gpu-patch` (so moving or deleting your cloned repo will not break it) and uses both `launchd` `WatchPaths` and a 5-minute cached safety check (`StartInterval`). Whenever a browser updates, it re-patches automatically, or if that browser is currently open it notifies you and patches as soon as you quit (`Cmd+Q`) *(Note: `python3 patch.py` will also ask to install this service for you automatically)*:
 ```bash
 bash install_auto_patch_service.sh
+
+# Contributors who want the LaunchAgent to run directly from the git repo:
+bash install_auto_patch_service.sh --dev
 ```
-*Zero CPU/RAM usage when idle. To uninstall anytime: `bash uninstall_auto_patch_service.sh`.*
+*Negligible CPU/RAM usage when idle (stat-cached fast path skips scanning unchanged bundles). To uninstall anytime: `bash uninstall_auto_patch_service.sh`.*
 
 ---
 

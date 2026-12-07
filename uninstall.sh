@@ -10,6 +10,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PLIST_NAME="io.github.chrome-macpro-gpu-patch.plist"
 TARGET_PLIST="$HOME/Library/LaunchAgents/$PLIST_NAME"
 RUNNER_SCRIPT="$HOME/.local/bin/chrome-macpro-gpu-patch-runner.sh"
+INSTALL_DIR="$HOME/.local/share/chrome-macpro-gpu-patch"
+CACHE_DIR="$HOME/.cache/chrome-macpro-gpu-patch"
 LOG_PATH="$HOME/Library/Logs/chrome_macpro_gpu_patch.log"
 BACKUP_DIR="$HOME/.chrome_macpro_backups"
 
@@ -100,6 +102,16 @@ fi
 if [ -f "$RUNNER_SCRIPT" ]; then
     rm -f "$RUNNER_SCRIPT"
     echo "[+] Removed runner script: $RUNNER_SCRIPT"
+fi
+
+if [ -d "$INSTALL_DIR" ] && [ "$INSTALL_DIR" != "$SCRIPT_DIR" ]; then
+    rm -rf "$INSTALL_DIR"
+    echo "[+] Removed installed runtime: $INSTALL_DIR"
+fi
+
+if [ -d "$CACHE_DIR" ]; then
+    rm -rf "$CACHE_DIR"
+    echo "[+] Removed auto-patch cache: $CACHE_DIR"
 fi
 
 # Warn if any legacy manual patch plists exist
