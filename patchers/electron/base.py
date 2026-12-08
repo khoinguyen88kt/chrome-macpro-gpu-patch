@@ -19,6 +19,7 @@ from ..base import (
     format_timestamp,
     notify,
     record_opt_in_slug,
+    _is_ignored_background_helper,
 )
 
 class BaseElectronPatcher(BaseBrowserPatcher):
@@ -204,20 +205,29 @@ class BaseElectronPatcher(BaseBrowserPatcher):
             "info": self._stat_tuple(info_plist),
         }
 
-    def get_running_pids(self, version=None):
-        """Returns active PIDs running inside this Electron .app bundle."""
-        pids = set()
+    def _inspect_electron_processes(self):
+        """Returns (all_pids, main_pids) running inside this Electron .app bundle."""
+        all_pids = set()
+        main_pids = set()
         if not self.app_path:
-            return pids
+            return all_pids, main_pids
         prefixes = {self.app_path.rstrip("/") + "/"}
         try:
             prefixes.add(os.path.realpath(self.app_path).rstrip("/") + "/")
         except OSError:
             pass
+        exe_bin = self.get_executable_bin()
+        exe_real = self.get_executable_real()
+        main_prefixes = {p for p in (exe_bin, exe_real) if p}
+        for mp in list(main_prefixes):
+            try:
+                main_prefixes.add(os.path.realpath(mp))
+            except OSError:
+                pass
         try:
             res = subprocess.run(["ps", "-axo", "pid,args"], capture_output=True, text=True, timeout=5)
             if res.returncode != 0:
-                return pids
+                return all_pids, main_pids
             my_pid = str(os.getpid())
             for line in res.stdout.splitlines():
                 parts = line.strip().split(None, 1)
@@ -227,39 +237,30 @@ class BaseElectronPatcher(BaseBrowserPatcher):
                 if pid_str == my_pid or not pid_str.isdigit():
                     continue
                 if any(cmdline.startswith(pref) for pref in prefixes):
-                    pids.add(int(pid_str))
-        except Exception:
-            pass
-        return pids
-
-    def get_watch_pids(self, version=None):
-        all_pids = self.get_running_pids(version)
-        if not all_pids:
-            return set(), set()
-        exe_bin = self.get_executable_bin()
-        exe_real = self.get_executable_real()
-        main_prefixes = {exe_bin, exe_real}
-        main_pids = set()
-        try:
-            res = subprocess.run(["ps", "-axo", "pid,args"], capture_output=True, text=True, timeout=5)
-            if res.returncode == 0:
-                for line in res.stdout.splitlines():
-                    parts = line.strip().split(None, 1)
-                    if len(parts) < 2 or not parts[0].isdigit():
+                    if _is_ignored_background_helper(cmdline):
                         continue
-                    pid = int(parts[0])
-                    if pid not in all_pids:
-                        continue
-                    cmdline = parts[1]
+                    pid = int(pid_str)
+                    all_pids.add(pid)
                     for mp in main_prefixes:
-                        if mp and (cmdline == mp or cmdline.startswith(mp + " ")):
+                        if cmdline == mp or cmdline.startswith(mp + " "):
                             main_pids.add(pid)
                             break
         except Exception:
             pass
+        return all_pids, main_pids
+
+    def get_running_pids(self, version=None):
+        """Returns active PIDs running inside this Electron .app bundle."""
+        all_pids, _ = self._inspect_electron_processes()
+        return all_pids
+
+    def get_watch_pids(self, version=None):
+        all_pids, main_pids = self._inspect_electron_processes()
+        if not all_pids:
+            return set(), set()
         return all_pids, (main_pids or all_pids)
 
-    def run_patch(self, auto=False, notify_user=False, check_only=False, restore_mode=False, force=False, test_gpu=False, fix_permissions=False, auto_yes=False):
+    def run_patch(self, auto=False, notify_user=False, check_only=False, restore_mode=False, force=False, test_gpu=False, fix_permissions=False, auto_yes=False, skip_stability_wait=False):
         self.last_auto_status = None
         self.last_deferred_version = None
 
@@ -283,7 +284,7 @@ class BaseElectronPatcher(BaseBrowserPatcher):
             if quick_ver and self._is_cached_patched(quick_ver):
                 self.last_auto_status = "cached_ok"
                 return 0
-            if not self._wait_for_bundle_stable():
+            if not skip_stability_wait and not self._wait_for_bundle_stable():
                 self.last_auto_status = "unstable"
                 return 0
 
@@ -336,7 +337,7 @@ class BaseElectronPatcher(BaseBrowserPatcher):
                 self.notify_once(
                     "running_skip",
                     f"{self.name} GPU Patch",
-                    f"{self.name} {current_ver} updated and needs GPU re-patching. Quit {self.name} (Cmd+Q) to apply it automatically.",
+                    f"{self.name} {current_ver} needs GPU patching. Quit {self.name} (Cmd+Q) and wait for the completion notification before reopening.",
                     version=current_ver,
                 )
             self.last_auto_status = "deferred_running"
@@ -363,7 +364,16 @@ class BaseElectronPatcher(BaseBrowserPatcher):
                 record_opt_in_slug(self.slug, enabled=True)
                 self.last_auto_status = "patched"
                 if notify_user or auto:
-                    notify(f"{self.name} GPU Patch", f"{self.name} {current_ver} has been patched for hardware GPU acceleration.")
+                    if self.get_running_pids(current_ver):
+                        notify(
+                            f"{self.name} GPU Patch",
+                            f"{self.name} {current_ver} has been patched. Quit (Cmd+Q) and reopen it to activate hardware GPU acceleration.",
+                        )
+                    else:
+                        notify(
+                            f"{self.name} GPU Patch",
+                            f"{self.name} {current_ver} has been patched for hardware GPU acceleration. You can reopen it now.",
+                        )
                 return 0
             else:
                 self.last_auto_status = "failed"

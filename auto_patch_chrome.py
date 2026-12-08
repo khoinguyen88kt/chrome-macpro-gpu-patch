@@ -11,7 +11,7 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)
 
 from patchers.chrome import ChromePatcher
-from patchers.base import acquire_file_lock, release_file_lock, wait_and_patch_deferred
+from patchers.base import acquire_file_lock, nudge_auto_watcher, release_file_lock, wait_and_patch_deferred
 
 def main():
     parser = argparse.ArgumentParser(description="Automated Chrome GPU patcher for legacy Mac GPUs")
@@ -28,6 +28,7 @@ def main():
     if args.auto and not args.check and not args.restore and not args.fix_permissions:
         auto_lock = acquire_file_lock("auto.lock", blocking=False, write_pid=True)
         if auto_lock is None:
+            nudge_auto_watcher()
             return 0
 
     try:
@@ -51,6 +52,8 @@ def main():
             wait_code = wait_and_patch_deferred([patcher], [patcher], notify_user=args.notify)
             if wait_code != 0:
                 code = wait_code
+        if not args.auto and not args.check and not args.fix_permissions:
+            nudge_auto_watcher()
         return code
     finally:
         release_file_lock(auto_lock)

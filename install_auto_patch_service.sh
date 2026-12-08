@@ -111,6 +111,11 @@ def add_path(path):
         seen.add(path)
         watch_paths.append(path)
 
+# Always watch standard application folders so newly installed browsers are caught right away
+for apps_dir in ("/Applications", os.path.expanduser("~/Applications")):
+    if os.path.isdir(apps_dir):
+        add_path(apps_dir)
+
 for slug, cls in AVAILABLE_PATCHERS.items():
     p = cls(repo_root=runtime_dir)
     if p.is_installed():

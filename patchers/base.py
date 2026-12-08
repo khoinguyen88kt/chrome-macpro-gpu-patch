@@ -9,6 +9,7 @@ import sys
 import pwd
 import re
 import json
+import errno
 import fcntl
 import select
 import signal
@@ -19,6 +20,29 @@ import time
 import shlex
 
 STATE_SCHEMA_VERSION = 1
+_RESCAN_REQUESTED = False
+_ACTIVE_WAKE_FN = None
+
+
+def _handle_rescan_signal(signum, frame):
+    global _RESCAN_REQUESTED
+    _RESCAN_REQUESTED = True
+    wake = _ACTIVE_WAKE_FN
+    if wake is not None:
+        wake()
+
+
+def install_rescan_signal_handler():
+    """Installs a safe SIGUSR1 handler before publishing PID in auto.lock so SIGUSR1 never terminates the watcher."""
+    if hasattr(signal, "SIGUSR1"):
+        signal.signal(signal.SIGUSR1, _handle_rescan_signal)
+
+
+def consume_rescan_requested():
+    global _RESCAN_REQUESTED
+    was_set = _RESCAN_REQUESTED
+    _RESCAN_REQUESTED = False
+    return was_set
 
 
 def format_timestamp():
@@ -108,6 +132,9 @@ def acquire_file_lock(lock_name, blocking=False, write_pid=False):
         fp.close()
         return None
     if write_pid:
+        # Install safe SIGUSR1 handler BEFORE writing our PID so concurrent nudges can never kill us
+        if lock_name == "auto.lock":
+            install_rescan_signal_handler()
         try:
             fp.seek(0)
             fp.truncate()
@@ -128,9 +155,69 @@ def read_lock_pid(lock_name):
         return None
 
 
+def nudge_auto_watcher():
+    """Sends SIGUSR1 to an actively running --auto watcher (only if auto.lock is currently held)."""
+    lock_path = os.path.join(get_cache_dir(), "auto.lock")
+    if not os.path.exists(lock_path) or not hasattr(signal, "SIGUSR1"):
+        return False
+    # Verify the lock is actually held right now so we never signal a stale/recycled PID
+    try:
+        with open(lock_path, "r+", encoding="utf-8") as fp:
+            try:
+                fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except (BlockingIOError, OSError):
+                # Lock is actively held by a live watcher; read its PID and nudge it
+                holder_pid = read_lock_pid("auto.lock")
+                if holder_pid and holder_pid != os.getpid():
+                    try:
+                        os.kill(holder_pid, signal.SIGUSR1)
+                        return True
+                    except OSError:
+                        pass
+                return False
+            else:
+                # Lock was NOT held; release immediately and do not signal any stale PID
+                try:
+                    fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                return False
+    except OSError:
+        return False
+
+
+def _is_ignored_background_helper(cmdline):
+    """Ignore detached crashpad/updater helpers that do not load the browser framework."""
+    for exe_marker in (
+        "/Helpers/chrome_crashpad_handler",
+        "/Helpers/crashpad_handler",
+    ):
+        idx = cmdline.find(exe_marker)
+        if idx != -1:
+            end_idx = idx + len(exe_marker)
+            if end_idx == len(cmdline) or cmdline[end_idx] == " ":
+                return True
+    for bundle_marker in (
+        "/Helpers/GoogleUpdater.app/",
+        "/Helpers/BraveUpdater.app/",
+        "/Helpers/GoogleSoftwareUpdate",
+        "/Frameworks/Sparkle.framework/",
+        "/Frameworks/Squirrel.framework/",
+    ):
+        if bundle_marker in cmdline:
+            return True
+    return False
+
+
 def release_file_lock(fp):
     if fp is None:
         return
+    try:
+        fp.seek(0)
+        fp.truncate()
+        fp.flush()
+    except OSError:
+        pass
     try:
         fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
     except OSError:
@@ -430,6 +517,8 @@ class BaseBrowserPatcher:
                 if pid_str == my_pid or "--dump-dom" in cmdline or not pid_str.isdigit():
                     continue
                 if any(cmdline.startswith(pref) for pref in prefixes):
+                    if _is_ignored_background_helper(cmdline):
+                        continue
                     pid = int(pid_str)
                     matched_ver = False
                     if ver_re is not None:
@@ -451,9 +540,7 @@ class BaseBrowserPatcher:
         version_pids, _ = self._inspect_running_processes()
         return set(version_pids.keys())
 
-    def get_running_pids(self, version=None):
-        """Returns active PIDs using `version` (or all running app PIDs if version is None)."""
-        version_pids, main_pids = self._inspect_running_processes()
+    def _select_running_pids(self, version_pids, main_pids, version=None):
         if version is None:
             all_pids = set(main_pids)
             for pids in version_pids.values():
@@ -470,10 +557,15 @@ class BaseBrowserPatcher:
             return set(main_pids)
         return set()
 
+    def get_running_pids(self, version=None):
+        """Returns active PIDs using `version` (or all running app PIDs if version is None)."""
+        version_pids, main_pids = self._inspect_running_processes()
+        return self._select_running_pids(version_pids, main_pids, version)
+
     def get_watch_pids(self, version=None):
         """Returns (all_running_pids, watch_pids) preferring main browser PIDs to avoid waking on tab closes."""
         version_pids, main_pids = self._inspect_running_processes()
-        all_pids = self.get_running_pids(version)
+        all_pids = self._select_running_pids(version_pids, main_pids, version)
         if not all_pids:
             return set(), set()
         if main_pids and (version is None or (version in version_pids and len(version_pids) == 1) or not version_pids):
@@ -1252,7 +1344,7 @@ class BaseBrowserPatcher:
                 stable = 0
         return True
 
-    def run_patch(self, auto=False, notify_user=False, check_only=False, restore_mode=False, force=False, test_gpu=False, fix_permissions=False, auto_yes=False):
+    def run_patch(self, auto=False, notify_user=False, check_only=False, restore_mode=False, force=False, test_gpu=False, fix_permissions=False, auto_yes=False, skip_stability_wait=False):
         self.last_auto_status = None
         self.last_deferred_version = None
 
@@ -1277,7 +1369,7 @@ class BaseBrowserPatcher:
                 self.last_auto_status = "cached_ok"
                 return 0
             # Cache missed (new version, fresh install, or first run): wait for bundle writes to settle
-            if not self._wait_for_bundle_stable():
+            if not skip_stability_wait and not self._wait_for_bundle_stable():
                 self.last_auto_status = "unstable"
                 return 0
 
@@ -1347,12 +1439,12 @@ class BaseBrowserPatcher:
         if running_pids:
             if auto:
                 print(f"[*] {self.name} {current_ver} is currently running. Deferring patch until it quits.")
-                print(f"    Quit {self.name} (Cmd+Q) and the background service will patch it right away.")
+                print(f"    Quit {self.name} (Cmd+Q) and wait for the completion notification before reopening.")
                 if notify_user or auto:
                     self.notify_once(
                         "running_skip",
                         f"{self.name} GPU Patch",
-                        f"{self.name} {current_ver} updated and needs GPU re-patching. Quit {self.name} (Cmd+Q) to apply it automatically.",
+                        f"{self.name} {current_ver} needs GPU patching. Quit {self.name} (Cmd+Q) and wait for the completion notification before reopening.",
                         version=current_ver,
                     )
                 self.last_auto_status = "deferred_running"
@@ -1388,6 +1480,12 @@ class BaseBrowserPatcher:
                         version=current_ver,
                     )
                 return 1
+
+            if auto and notify_user:
+                notify(
+                    f"{self.name} GPU Patch",
+                    f"Patching {self.name} {current_ver} in the background. Please wait for the completion notification before reopening.",
+                )
 
             # 2. Validate & prepare all binary patches in memory BEFORE mutating anything on disk
             patched_data = self.prepare_binary_patches(current_ver)
@@ -1444,7 +1542,16 @@ class BaseBrowserPatcher:
                 self.clear_notifications()
                 self.last_auto_status = "patched"
                 if notify_user or auto:
-                    notify(f"{self.name} GPU Patch", f"{self.name} {current_ver} has been patched for hardware GPU acceleration.")
+                    if self.get_running_pids(current_ver):
+                        notify(
+                            f"{self.name} GPU Patch",
+                            f"{self.name} {current_ver} has been patched. Quit (Cmd+Q) and reopen it to activate hardware GPU acceleration.",
+                        )
+                    else:
+                        notify(
+                            f"{self.name} GPU Patch",
+                            f"{self.name} {current_ver} has been patched for hardware GPU acceleration. You can reopen it now.",
+                        )
                 return 0
             else:
                 print(f"[!] Codesign check returned warnings for {self.name}.")
@@ -1461,23 +1568,43 @@ class BaseBrowserPatcher:
             release_file_lock(patch_lock)
 
 
-def wait_and_patch_deferred(deferred_patchers, all_targets, notify_user=False, max_wait=None):
+def wait_and_patch_deferred(
+    deferred_patchers,
+    all_targets,
+    notify_user=False,
+    max_wait=None,
+    rescan_interval=None,
+    discover_targets=None,
+):
     """Waits with near-zero CPU for deferred running apps to exit, then patches them immediately.
 
     Uses macOS kqueue (KQ_FILTER_PROC / KQ_NOTE_EXIT) when available, with a safe polling fallback.
-    Listens for SIGUSR1 so concurrent WatchPaths events can trigger an immediate rescan of other apps.
+    Waits until all deferred apps exit (or are patched/uninstalled) with no blind restart gap,
+    periodically rescanning other apps (and newly installed browsers) every `rescan_interval` seconds
+    or immediately on SIGUSR1.
     """
     if not deferred_patchers:
         return 0
 
     if max_wait is None:
-        try:
-            max_wait = float(os.environ.get("CHROME_GPU_PATCH_WAIT_SECONDS", "240"))
-        except ValueError:
-            max_wait = 240.0
-    if max_wait <= 0:
+        raw_wait = os.environ.get("CHROME_GPU_PATCH_WAIT_SECONDS", "").strip().lower()
+        if raw_wait and raw_wait not in ("none", "inf", "infinite"):
+            try:
+                max_wait = float(raw_wait)
+            except ValueError:
+                max_wait = None
+    if max_wait is not None and max_wait <= 0:
         return 0
 
+    if rescan_interval is None:
+        try:
+            rescan_interval = float(os.environ.get("CHROME_GPU_PATCH_RESCAN_SECONDS", "300"))
+        except ValueError:
+            rescan_interval = 300.0
+    if rescan_interval <= 0:
+        rescan_interval = 300.0
+
+    current_targets = list(all_targets)
     pending = {p.app_path: (p, getattr(p, "last_deferred_version", None)) for p in deferred_patchers}
     stop_flag = {"stop": False, "rescan": False}
 
@@ -1511,20 +1638,39 @@ def wait_and_patch_deferred(deferred_patchers, all_targets, notify_user=False, m
         stop_flag["rescan"] = True
         _wake_pipe()
 
+    global _ACTIVE_WAKE_FN
+    prev_wake_fn = _ACTIVE_WAKE_FN
+    _ACTIVE_WAKE_FN = _wake_pipe
+    if consume_rescan_requested():
+        stop_flag["rescan"] = True
+
     signal.signal(signal.SIGTERM, _on_stop)
     signal.signal(signal.SIGINT, _on_stop)
     if hasattr(signal, "SIGUSR1"):
         signal.signal(signal.SIGUSR1, _on_rescan)
 
-    deadline = time.monotonic() + max_wait
+    deadline = (time.monotonic() + max_wait) if max_wait is not None else None
+    next_rescan = time.monotonic() + rescan_interval
     exit_code = 0
 
     try:
-        while pending and not stop_flag["stop"] and time.monotonic() < deadline:
+        while pending and not stop_flag["stop"]:
+            now = time.monotonic()
+            if deadline is not None and now >= deadline:
+                break
+
             _drain_pipe()
-            if stop_flag["rescan"]:
+            if consume_rescan_requested():
+                stop_flag["rescan"] = True
+            if stop_flag["rescan"] or now >= next_rescan:
                 stop_flag["rescan"] = False
-                for other in all_targets:
+                next_rescan = time.monotonic() + rescan_interval
+                if discover_targets is not None:
+                    try:
+                        current_targets = list(discover_targets())
+                    except Exception:
+                        pass
+                for other in current_targets:
                     if other.app_path in pending:
                         continue
                     code = other.run_patch(auto=True, notify_user=notify_user)
@@ -1536,37 +1682,60 @@ def wait_and_patch_deferred(deferred_patchers, all_targets, notify_user=False, m
             watch_pid_map = {}
             ready_now = []
             for app_path, (patcher, target_ver) in list(pending.items()):
-                all_pids, watch_pids = patcher.get_watch_pids(target_ver)
+                if not patcher.is_installed():
+                    pending.pop(app_path, None)
+                    continue
+                cur_ver = patcher.get_current_version()
+                if cur_ver and patcher._is_cached_patched(cur_ver):
+                    pending.pop(app_path, None)
+                    continue
+                check_ver = cur_ver or target_ver
+                all_pids, watch_pids = patcher.get_watch_pids(check_ver)
                 if not all_pids:
-                    ready_now.append((app_path, patcher))
+                    ready_now.append((app_path, patcher, target_ver, cur_ver))
                 else:
                     for pid in watch_pids:
                         watch_pid_map[pid] = app_path
 
+            if not pending:
+                break
+
             if ready_now:
-                # Brief pause so helper/crashpad teardown finishes before touching bundle files
-                time.sleep(1.0)
-                for app_path, patcher in ready_now:
+                # Brief pause so helper teardown finishes without adding a multi-second race window
+                time.sleep(0.3)
+                for app_path, patcher, orig_ver, cur_ver in ready_now:
                     if stop_flag["stop"]:
                         break
-                    target_ver = pending[app_path][1]
-                    if patcher.get_running_pids(target_ver):
+                    check_ver = cur_ver or orig_ver
+                    if patcher.get_running_pids(check_ver):
                         continue
                     print(f"[{format_timestamp()}] [*] {patcher.name} exited. Applying deferred GPU patch...")
-                    code = patcher.run_patch(auto=True, notify_user=notify_user)
+                    same_ver = orig_ver is not None and cur_ver == orig_ver
+                    code = patcher.run_patch(
+                        auto=True,
+                        notify_user=notify_user,
+                        skip_stability_wait=same_ver,
+                    )
                     if getattr(patcher, "last_auto_status", None) == "deferred_running":
-                        pending[app_path] = (patcher, getattr(patcher, "last_deferred_version", target_ver))
+                        pending[app_path] = (patcher, getattr(patcher, "last_deferred_version", check_ver))
                     else:
                         pending.pop(app_path, None)
                         if code != 0:
                             exit_code = code
                 continue
 
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or stop_flag["stop"]:
+            now = time.monotonic()
+            if stop_flag["stop"]:
                 break
+            until_rescan = max(0.05, next_rescan - now)
+            if deadline is not None:
+                remaining = deadline - now
+                if remaining <= 0:
+                    break
+                wait_slice = min(remaining, until_rescan)
+            else:
+                wait_slice = until_rescan
 
-            wait_slice = min(remaining, 15.0)
             used_kqueue = False
             if hasattr(select, "kqueue") and hasattr(select, "KQ_FILTER_PROC"):
                 kq = None
@@ -1581,6 +1750,8 @@ def wait_and_patch_deferred(deferred_patchers, all_targets, notify_user=False, m
                         )
                     ], 0, 0)
                     attached = 0
+                    pid_already_exited = False
+                    attach_failed = False
                     for pid in list(watch_pid_map.keys()):
                         try:
                             ev = select.kevent(
@@ -1591,12 +1762,15 @@ def wait_and_patch_deferred(deferred_patchers, all_targets, notify_user=False, m
                             )
                             kq.control([ev], 0, 0)
                             attached += 1
-                        except OSError:
-                            attached = -1
+                        except OSError as exc:
+                            if exc.errno == errno.ESRCH:
+                                pid_already_exited = True
+                            else:
+                                attach_failed = True
                             break
-                    if attached == -1:
+                    if pid_already_exited:
                         continue
-                    if attached > 0:
+                    if attached > 0 and not attach_failed:
                         used_kqueue = True
                         try:
                             kq.control(None, max(1, attached + 1), wait_slice)
@@ -1612,7 +1786,9 @@ def wait_and_patch_deferred(deferred_patchers, all_targets, notify_user=False, m
                             pass
 
             if not used_kqueue:
-                slice_end = min(deadline, time.monotonic() + wait_slice)
+                slice_end = time.monotonic() + wait_slice
+                if deadline is not None:
+                    slice_end = min(deadline, slice_end)
                 while time.monotonic() < slice_end and not stop_flag["stop"] and not stop_flag["rescan"]:
                     exited_any = False
                     for pid in list(watch_pid_map.keys()):
@@ -1631,6 +1807,7 @@ def wait_and_patch_deferred(deferred_patchers, all_targets, notify_user=False, m
                     except (InterruptedError, OSError):
                         pass
     finally:
+        _ACTIVE_WAKE_FN = prev_wake_fn
         signal.signal(signal.SIGTERM, prev_term)
         signal.signal(signal.SIGINT, prev_int)
         if prev_usr1 is not None and hasattr(signal, "SIGUSR1"):

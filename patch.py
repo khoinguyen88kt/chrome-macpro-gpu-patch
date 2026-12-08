@@ -5,7 +5,6 @@ Restores hardware acceleration (Compositing, WebGL, WebGPU) on modern Chromium b
 """
 import os
 import sys
-import signal
 import argparse
 
 __version__ = "1.7.2"
@@ -17,7 +16,8 @@ sys.path.insert(0, SCRIPT_DIR)
 from patchers import AVAILABLE_PATCHERS, OPT_IN_PATCHERS, ALL_PATCHERS
 from patchers.base import (
     acquire_file_lock,
-    read_lock_pid,
+    consume_rescan_requested,
+    nudge_auto_watcher,
     release_file_lock,
     get_opt_in_slugs,
     wait_and_patch_deferred,
@@ -60,6 +60,26 @@ def get_installed_patchers(use_spotlight=True):
         if p.is_installed():
             installed[slug] = p
     return installed
+
+
+def discover_auto_targets():
+    """Returns all installed browsers plus opted-in Electron apps for fast --auto sweeps."""
+    targets = list(get_installed_patchers(use_spotlight=False).values())
+    opt_in_slugs = set(get_opt_in_slugs())
+    for slug, cls in OPT_IN_PATCHERS.items():
+        p = cls(repo_root=SCRIPT_DIR, use_spotlight=False)
+        if not p.is_installed():
+            continue
+        real_file = getattr(p, "get_executable_real", lambda: "")()
+        exe_bin = getattr(p, "get_executable_bin", lambda: "")()
+        is_opted_in = (
+            slug in opt_in_slugs
+            or (real_file and os.path.exists(real_file))
+            or (exe_bin and p.is_launcher_patched(exe_bin))
+        )
+        if is_opted_in:
+            targets.append(p)
+    return targets
 
 def check_and_prompt_launchagent(auto_yes=False):
     """
@@ -214,13 +234,8 @@ def main():
         auto_lock = acquire_file_lock("auto.lock", blocking=False, write_pid=True)
         if auto_lock is None:
             # Another background watcher is already active (or waiting for a browser to exit).
-            # Nudge it via SIGUSR1 so it immediately rescans any other updated apps.
-            holder_pid = read_lock_pid("auto.lock")
-            if holder_pid and holder_pid != os.getpid() and hasattr(signal, "SIGUSR1"):
-                try:
-                    os.kill(holder_pid, signal.SIGUSR1)
-                except OSError:
-                    pass
+            # Nudge it via SIGUSR1 so it immediately rescans any other updated or newly installed apps.
+            nudge_auto_watcher()
             return 0
 
     try:
@@ -228,25 +243,11 @@ def main():
             if args.update_app:
                 print("[!] Error: --update-app requires specifying a specific application target (e.g. 'python3 patch.py vscode --update-app').")
                 return 1
-            installed = get_installed_patchers(use_spotlight=not args.auto)
-            targets_to_run = list(installed.values())
-
-            # If in auto background watcher mode, also re-patch opted-in apps if they were previously enabled
             if args.auto:
-                opt_in_slugs = set(get_opt_in_slugs())
-                for slug, cls in OPT_IN_PATCHERS.items():
-                    p = cls(repo_root=SCRIPT_DIR, use_spotlight=False)
-                    if not p.is_installed():
-                        continue
-                    real_file = getattr(p, "get_executable_real", lambda: "")()
-                    exe_bin = getattr(p, "get_executable_bin", lambda: "")()
-                    is_opted_in = (
-                        slug in opt_in_slugs
-                        or (real_file and os.path.exists(real_file))
-                        or (exe_bin and p.is_launcher_patched(exe_bin))
-                    )
-                    if is_opted_in:
-                        targets_to_run.append(p)
+                targets_to_run = discover_auto_targets()
+            else:
+                installed = get_installed_patchers(use_spotlight=True)
+                targets_to_run = list(installed.values())
 
             if not targets_to_run:
                 if not args.auto:
@@ -272,33 +273,55 @@ def main():
             return 1
 
         overall_exit_code = 0
-        for patcher in targets_to_run:
-            code = patcher.run_patch(
-                auto=args.auto,
-                notify_user=args.notify,
-                check_only=args.check,
-                restore_mode=args.restore,
-                force=args.force,
-                test_gpu=args.test_gpu,
-                fix_permissions=args.fix_permissions,
-                auto_yes=args.yes
-            )
-            if code != 0:
-                overall_exit_code = code
-
-        if args.auto and not args.no_wait and not args.check and not args.test_gpu and not args.restore and not args.fix_permissions:
-            deferred = [
-                p for p in targets_to_run
-                if getattr(p, "last_auto_status", None) == "deferred_running"
-            ]
-            if deferred:
-                wait_code = wait_and_patch_deferred(
-                    deferred,
-                    targets_to_run,
+        auto_loop_guard = 0
+        while True:
+            for patcher in targets_to_run:
+                code = patcher.run_patch(
+                    auto=args.auto,
                     notify_user=args.notify,
+                    check_only=args.check,
+                    restore_mode=args.restore,
+                    force=args.force,
+                    test_gpu=args.test_gpu,
+                    fix_permissions=args.fix_permissions,
+                    auto_yes=args.yes
                 )
-                if wait_code != 0:
-                    overall_exit_code = wait_code
+                if code != 0:
+                    overall_exit_code = code
+
+            if args.auto and not args.no_wait and not args.check and not args.test_gpu and not args.restore and not args.fix_permissions:
+                deferred = [
+                    p for p in targets_to_run
+                    if getattr(p, "last_auto_status", None) == "deferred_running"
+                ]
+                if deferred:
+                    wait_code = wait_and_patch_deferred(
+                        deferred,
+                        targets_to_run,
+                        notify_user=args.notify,
+                        discover_targets=discover_auto_targets if target == "all" else None,
+                    )
+                    if wait_code != 0:
+                        overall_exit_code = wait_code
+
+            if (
+                args.auto
+                and not args.check
+                and not args.test_gpu
+                and not args.restore
+                and not args.fix_permissions
+                and auto_loop_guard < 5
+                and consume_rescan_requested()
+            ):
+                auto_loop_guard += 1
+                if target == "all":
+                    targets_to_run = discover_auto_targets()
+                continue
+            break
+
+        if not args.auto and not args.check and not args.test_gpu and not args.fix_permissions:
+            # Wake any background watcher waiting on a browser we just patched/restored manually
+            nudge_auto_watcher()
 
         if overall_exit_code == 0 and not args.check and not args.test_gpu and not args.restore and not args.auto and not args.fix_permissions:
             check_and_prompt_launchagent(auto_yes=args.yes)
