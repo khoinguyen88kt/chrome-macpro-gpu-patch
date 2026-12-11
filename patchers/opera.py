@@ -144,6 +144,25 @@ class OperaPatcher(BaseBrowserPatcher):
             return False
 
         def patch_p3_gpumode(data: bytearray):
+            # 1. Anchored dynamic pattern (Chromium M153 through M158+, e.g. Opera 141+)
+            #    Matches intervening instructions (.{0,16}) and trailing `mov rax, [rbx + ...]` (48 8b 83)
+            #    to avoid false positives outside the GPU mode selection path.
+            p3_anchor = re.compile(rb"\x84\xc0(\x0f\x84.{4}|\x74.)(.{0,16})\xc7\x45(.)\x03\x00\x00\x00\x48\x8b\x83", re.DOTALL)
+            m_anc = p3_anchor.search(data)
+            if m_anc:
+                jump_pos = m_anc.start() + 2
+                jump_len = len(m_anc.group(1))
+                data[jump_pos : jump_pos + jump_len] = b"\x90" * jump_len
+                val_pos = jump_pos + jump_len + len(m_anc.group(2)) + 3
+                data[val_pos] = 0x01
+                print(f"[+] Patch 3 (GpuMode fallback to HARDWARE_GL) applied successfully at {hex(jump_pos)}!")
+                return True
+            p3_applied_re = re.compile(rb"\x84\xc0(?:\x90{2}|\x90{6})(.{0,16})\xc7\x45.\x01\x00\x00\x00\x48\x8b\x83", re.DOTALL)
+            if p3_applied_re.search(data):
+                print("[*] Patch 3 (GpuMode fallback to HARDWARE_GL) is already applied.")
+                return True
+
+            # 2. Legacy fallback for older Opera builds (< M158)
             p3_re = re.compile(rb"\x84\xc0\x0f\x84(....)\xc7\x45(.)\x03\x00\x00\x00", re.DOTALL)
             m = p3_re.search(data)
             if m:
@@ -152,7 +171,7 @@ class OperaPatcher(BaseBrowserPatcher):
                 # Force HARDWARE_GL (0x01) instead of FALLBACK_SOFTWARE (0x03)
                 offset_val = m.end() - 4
                 data[offset_val] = 0x01
-                print(f"[+] Patch 3 (GpuMode fallback to HARDWARE_GL) applied successfully at {hex(offset_jmp)}!")
+                print(f"[+] Patch 3 (GpuMode fallback to HARDWARE_GL - Legacy) applied successfully at {hex(offset_jmp)}!")
                 return True
             if re.search(rb"\x84\xc0\x90{6}\xc7\x45.\x01\x00\x00\x00", data):
                 print("[*] Patch 3 (GpuMode fallback to HARDWARE_GL) is already applied.")
