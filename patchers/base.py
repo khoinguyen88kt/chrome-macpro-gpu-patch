@@ -8,20 +8,236 @@ import os
 import sys
 import pwd
 import re
+import json
+import errno
+import fcntl
+import select
+import signal
 import shutil
 import subprocess
 import glob
 import time
 import shlex
 
+STATE_SCHEMA_VERSION = 1
+_RESCAN_REQUESTED = False
+_ACTIVE_WAKE_FN = None
+
+
+def _handle_rescan_signal(signum, frame):
+    global _RESCAN_REQUESTED
+    _RESCAN_REQUESTED = True
+    wake = _ACTIVE_WAKE_FN
+    if wake is not None:
+        wake()
+
+
+def install_rescan_signal_handler():
+    """Installs a safe SIGUSR1 handler before publishing PID in auto.lock so SIGUSR1 never terminates the watcher."""
+    if hasattr(signal, "SIGUSR1"):
+        signal.signal(signal.SIGUSR1, _handle_rescan_signal)
+
+
+def consume_rescan_requested():
+    global _RESCAN_REQUESTED
+    was_set = _RESCAN_REQUESTED
+    _RESCAN_REQUESTED = False
+    return was_set
+
+
+def format_timestamp():
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def get_cache_dir():
+    raw = os.environ.get("CHROME_GPU_PATCH_CACHE_DIR") or "~/.cache/chrome-macpro-gpu-patch"
+    return os.path.expanduser(raw)
+
+
+def get_state_path():
+    return os.path.join(get_cache_dir(), "state.json")
+
+
+def _default_state():
+    return {
+        "schema_version": STATE_SCHEMA_VERSION,
+        "patched": {},
+        "notified": {},
+        "opt_in": [],
+        "known_paths": {},
+    }
+
+
+def load_state():
+    path = get_state_path()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict) or data.get("schema_version") != STATE_SCHEMA_VERSION:
+            return _default_state()
+        state = _default_state()
+        if isinstance(data.get("patched"), dict):
+            state["patched"] = data["patched"]
+        if isinstance(data.get("notified"), dict):
+            state["notified"] = data["notified"]
+        if isinstance(data.get("opt_in"), list):
+            state["opt_in"] = [str(s) for s in data["opt_in"]]
+        if isinstance(data.get("known_paths"), dict):
+            state["known_paths"] = {str(k): str(v) for k, v in data["known_paths"].items()}
+        return state
+    except Exception:
+        return _default_state()
+
+
+def save_state(state):
+    cache_dir = get_cache_dir()
+    path = get_state_path()
+    tmp_path = f"{path}.tmp.{os.getpid()}"
+    try:
+        os.makedirs(cache_dir, exist_ok=True)
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2, sort_keys=True)
+        os.replace(tmp_path, path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def record_opt_in_slug(slug, enabled=True):
+    state = load_state()
+    opt_in = [s for s in state.get("opt_in", []) if s != slug]
+    if enabled:
+        opt_in.append(slug)
+    state["opt_in"] = sorted(set(opt_in))
+    save_state(state)
+
+
+def get_opt_in_slugs():
+    state = load_state()
+    return list(state.get("opt_in", []))
+
+
+def acquire_file_lock(lock_name, blocking=False, write_pid=False):
+    cache_dir = get_cache_dir()
+    os.makedirs(cache_dir, exist_ok=True)
+    lock_path = os.path.join(cache_dir, lock_name)
+    fp = open(lock_path, "a+", encoding="utf-8")
+    flags = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        fcntl.flock(fp.fileno(), flags)
+    except (BlockingIOError, OSError):
+        fp.close()
+        return None
+    if write_pid:
+        # Install safe SIGUSR1 handler BEFORE writing our PID so concurrent nudges can never kill us
+        if lock_name == "auto.lock":
+            install_rescan_signal_handler()
+        try:
+            fp.seek(0)
+            fp.truncate()
+            fp.write(f"{os.getpid()}\n")
+            fp.flush()
+        except OSError:
+            pass
+    return fp
+
+
+def read_lock_pid(lock_name):
+    lock_path = os.path.join(get_cache_dir(), lock_name)
+    try:
+        with open(lock_path, "r", encoding="utf-8") as f:
+            raw = f.read().strip()
+        return int(raw) if raw.isdigit() else None
+    except Exception:
+        return None
+
+
+def nudge_auto_watcher():
+    """Sends SIGUSR1 to an actively running --auto watcher (only if auto.lock is currently held)."""
+    lock_path = os.path.join(get_cache_dir(), "auto.lock")
+    if not os.path.exists(lock_path) or not hasattr(signal, "SIGUSR1"):
+        return False
+    # Verify the lock is actually held right now so we never signal a stale/recycled PID
+    try:
+        with open(lock_path, "r+", encoding="utf-8") as fp:
+            try:
+                fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except (BlockingIOError, OSError):
+                # Lock is actively held by a live watcher; read its PID and nudge it
+                holder_pid = read_lock_pid("auto.lock")
+                if holder_pid and holder_pid != os.getpid():
+                    try:
+                        os.kill(holder_pid, signal.SIGUSR1)
+                        return True
+                    except OSError:
+                        pass
+                return False
+            else:
+                # Lock was NOT held; release immediately and do not signal any stale PID
+                try:
+                    fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                return False
+    except OSError:
+        return False
+
+
+def _is_ignored_background_helper(cmdline):
+    """Ignore detached crashpad/updater helpers that do not load the browser framework."""
+    for exe_marker in (
+        "/Helpers/chrome_crashpad_handler",
+        "/Helpers/crashpad_handler",
+    ):
+        idx = cmdline.find(exe_marker)
+        if idx != -1:
+            end_idx = idx + len(exe_marker)
+            if end_idx == len(cmdline) or cmdline[end_idx] == " ":
+                return True
+    for bundle_marker in (
+        "/Helpers/GoogleUpdater.app/",
+        "/Helpers/BraveUpdater.app/",
+        "/Helpers/GoogleSoftwareUpdate",
+        "/Frameworks/Sparkle.framework/",
+        "/Frameworks/Squirrel.framework/",
+    ):
+        if bundle_marker in cmdline:
+            return True
+    return False
+
+
+def release_file_lock(fp):
+    if fp is None:
+        return
+    try:
+        fp.seek(0)
+        fp.truncate()
+        fp.flush()
+    except OSError:
+        pass
+    try:
+        fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        fp.close()
+    except OSError:
+        pass
+
+
 def notify(title, message):
+    if os.environ.get("CHROME_GPU_PATCH_NO_NOTIFY"):
+        return
     try:
         esc_title = str(title).replace("\\", "\\\\").replace('"', '\\"')
         esc_msg = str(message).replace("\\", "\\\\").replace('"', '\\"')
         subprocess.run([
             "osascript", "-e",
             f'display notification "{esc_msg}" with title "{esc_title}" sound name "Glass"'
-        ], capture_output=True)
+        ], capture_output=True, timeout=5)
     except Exception:
         pass
 
@@ -94,13 +310,14 @@ class BaseBrowserPatcher:
     backup_base_dir = ""
     certificate_name = "LocalCodeSigner"
 
-    def __init__(self, repo_root=None, app_path=None):
+    def __init__(self, repo_root=None, app_path=None, use_spotlight=True):
         if repo_root is None:
             # Fallback to repo root directory (parent of patchers/)
             self.repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         else:
             self.repo_root = repo_root
         self.custom_app_path = app_path
+        self.use_spotlight = use_spotlight
         self.app_path = self.find_app()
 
     def find_via_mdfind(self):
@@ -153,10 +370,22 @@ class BaseBrowserPatcher:
             if os.path.exists(expanded):
                 return expanded
 
+        # Tier 3.5: Check previously discovered custom install path from cache
+        if self.slug:
+            cached_path = load_state().get("known_paths", {}).get(self.slug)
+            if cached_path and os.path.exists(cached_path):
+                return cached_path
+
         # Tier 4: Dynamic system-wide discovery via macOS Spotlight (mdfind)
-        found = self.find_via_mdfind()
-        if found:
-            return found
+        if self.use_spotlight:
+            found = self.find_via_mdfind()
+            if found:
+                if self.slug:
+                    st = load_state()
+                    if st.get("known_paths", {}).get(self.slug) != found:
+                        st.setdefault("known_paths", {})[self.slug] = found
+                        save_state(st)
+                return found
 
         # Tier 5: Fallback to default expected path
         if self.possible_app_paths:
@@ -251,36 +480,203 @@ class BaseBrowserPatcher:
             print(f"[*] Backing up original launcher to {launcher_bak}...")
             safe_copy(launcher_dst, launcher_bak)
 
-    def get_running_versions(self):
-        """Returns the set of framework versions currently loaded by active processes of this browser."""
-        running_versions = set()
-        if not self.app_path or not self.framework_name:
-            return running_versions
+    def _inspect_running_processes(self):
+        """Returns (version_pids_map, main_pids) for active processes belonging to this app bundle."""
+        version_pids = {}
+        main_pids = set()
+        if not self.app_path:
+            return version_pids, main_pids
         prefixes = {self.app_path.rstrip("/") + "/"}
         try:
             prefixes.add(os.path.realpath(self.app_path).rstrip("/") + "/")
         except OSError:
             pass
-        ver_re = re.compile(re.escape(self.framework_name) + r"/Versions/([^/]+)/")
+        launcher_dst = self.get_launcher_dst() if self.launcher_name else ""
+        launcher_prefixes = set()
+        if launcher_dst:
+            launcher_prefixes.add(launcher_dst)
+            try:
+                launcher_prefixes.add(os.path.realpath(launcher_dst))
+            except OSError:
+                pass
+        ver_re = (
+            re.compile(re.escape(self.framework_name) + r"/Versions/([^/]+)/")
+            if self.framework_name
+            else None
+        )
         try:
             res = subprocess.run(["ps", "-axo", "pid,args"], capture_output=True, text=True, timeout=5)
             if res.returncode != 0:
-                return running_versions
+                return version_pids, main_pids
             my_pid = str(os.getpid())
             for line in res.stdout.splitlines():
                 parts = line.strip().split(None, 1)
                 if len(parts) < 2:
                     continue
                 pid_str, cmdline = parts
-                if pid_str == my_pid or "--dump-dom" in cmdline:
+                if pid_str == my_pid or "--dump-dom" in cmdline or not pid_str.isdigit():
                     continue
                 if any(cmdline.startswith(pref) for pref in prefixes):
-                    m = ver_re.search(cmdline)
-                    if m and m.group(1) != "Current":
-                        running_versions.add(m.group(1))
+                    if _is_ignored_background_helper(cmdline):
+                        continue
+                    pid = int(pid_str)
+                    matched_ver = False
+                    if ver_re is not None:
+                        m = ver_re.search(cmdline)
+                        if m and m.group(1) != "Current":
+                            version_pids.setdefault(m.group(1), set()).add(pid)
+                            matched_ver = True
+                    if not matched_ver and launcher_prefixes:
+                        for lp in launcher_prefixes:
+                            if cmdline == lp or cmdline.startswith(lp + " "):
+                                main_pids.add(pid)
+                                break
         except Exception:
             pass
-        return running_versions
+        return version_pids, main_pids
+
+    def get_running_versions(self):
+        """Returns the set of framework versions currently loaded by active processes of this browser."""
+        version_pids, _ = self._inspect_running_processes()
+        return set(version_pids.keys())
+
+    def _select_running_pids(self, version_pids, main_pids, version=None):
+        if version is None:
+            all_pids = set(main_pids)
+            for pids in version_pids.values():
+                all_pids.update(pids)
+            return all_pids
+        if version in version_pids:
+            pids = set(version_pids[version])
+            # Include the main launcher PID when no other version is currently running
+            if len(version_pids) == 1:
+                pids.update(main_pids)
+            return pids
+        # If no helper version strings are visible yet (e.g. during startup), check main process PIDs
+        if not version_pids and main_pids:
+            return set(main_pids)
+        return set()
+
+    def get_running_pids(self, version=None):
+        """Returns active PIDs using `version` (or all running app PIDs if version is None)."""
+        version_pids, main_pids = self._inspect_running_processes()
+        return self._select_running_pids(version_pids, main_pids, version)
+
+    def get_watch_pids(self, version=None):
+        """Returns (all_running_pids, watch_pids) preferring main browser PIDs to avoid waking on tab closes."""
+        version_pids, main_pids = self._inspect_running_processes()
+        all_pids = self._select_running_pids(version_pids, main_pids, version)
+        if not all_pids:
+            return set(), set()
+        if main_pids and (version is None or (version in version_pids and len(version_pids) == 1) or not version_pids):
+            return all_pids, set(main_pids)
+        return all_pids, all_pids
+
+    def _stat_tuple(self, path):
+        if not path:
+            return None
+        try:
+            st = os.stat(path)
+            return [st.st_ino, st.st_mtime_ns, st.st_size]
+        except OSError:
+            return None
+
+    def _get_patcher_signature(self):
+        """Signature of the patcher code and launcher source so cache auto-invalidates on patcher updates."""
+        parts = [self.slug, str(STATE_SCHEMA_VERSION)]
+        check_paths = [
+            os.path.abspath(__file__),
+            os.path.join(self.repo_root, "patch.py"),
+            os.path.join(self.repo_root, self.launcher_src) if self.launcher_src else "",
+        ]
+        for p in check_paths:
+            st = self._stat_tuple(p)
+            parts.append(f"{os.path.basename(p)}:{st[1]}:{st[2]}" if st else "missing")
+        return "|".join(parts)
+
+    def _collect_bundle_fingerprint(self, version):
+        fw_bin = self.get_framework_bin(version) if version else ""
+        launcher_dst = self.get_launcher_dst() if self.launcher_name else ""
+        info_plist = os.path.join(self.app_path, "Contents/Info.plist")
+        code_res = os.path.join(self.app_path, "Contents/_CodeSignature/CodeResources")
+        return {
+            "fw": self._stat_tuple(fw_bin),
+            "launcher": self._stat_tuple(launcher_dst),
+            "info": self._stat_tuple(info_plist),
+            "codesig": self._stat_tuple(code_res),
+        }
+
+    def _is_cached_patched(self, version):
+        if not version or not self.app_path:
+            return False
+        state = load_state()
+        entry = state.get("patched", {}).get(self.app_path)
+        if not isinstance(entry, dict):
+            return False
+        if entry.get("version") != version:
+            return False
+        if entry.get("patcher_sig") != self._get_patcher_signature():
+            return False
+        fp = self._collect_bundle_fingerprint(version)
+        if not fp.get("fw") or not fp.get("launcher"):
+            return False
+        return entry.get("files") == fp
+
+    def _record_patched_cache(self, version):
+        if not version or not self.app_path:
+            return
+        fp = self._collect_bundle_fingerprint(version)
+        if not fp.get("fw") or not fp.get("launcher"):
+            return
+        state = load_state()
+        state["patched"][self.app_path] = {
+            "slug": self.slug,
+            "version": version,
+            "patcher_sig": self._get_patcher_signature(),
+            "files": fp,
+            "verified_at": int(time.time()),
+        }
+        save_state(state)
+
+    def _clear_patched_cache(self):
+        if not self.app_path:
+            return
+        state = load_state()
+        changed = False
+        if self.app_path in state.get("patched", {}):
+            del state["patched"][self.app_path]
+            changed = True
+        prefix = f"{self.app_path}::"
+        for k in [k for k in state.get("notified", {}) if k.startswith(prefix)]:
+            del state["notified"][k]
+            changed = True
+        if changed:
+            save_state(state)
+
+    def notify_once(self, event_key, title, message, version="", cooldown_sec=86400):
+        """Sends a macOS notification at most once per cooldown window for a given (app, version, event)."""
+        state = load_state()
+        key = f"{self.app_path}::{version}::{event_key}"
+        now = int(time.time())
+        last_sent = state.get("notified", {}).get(key, 0)
+        if isinstance(last_sent, (int, float)) and (now - last_sent) < cooldown_sec:
+            return False
+        notify(title, message)
+        state.setdefault("notified", {})[key] = now
+        save_state(state)
+        return True
+
+    def clear_notifications(self):
+        if not self.app_path:
+            return
+        state = load_state()
+        prefix = f"{self.app_path}::"
+        removed = False
+        for k in [k for k in state.get("notified", {}) if k.startswith(prefix)]:
+            del state["notified"][k]
+            removed = True
+        if removed:
+            save_state(state)
 
     def check_write_permissions(self, version):
         """Pre-flight check ensuring the target app bundle is writable before creating backups or mutating files."""
@@ -948,9 +1344,14 @@ class BaseBrowserPatcher:
                 stable = 0
         return True
 
-    def run_patch(self, auto=False, notify_user=False, check_only=False, restore_mode=False, force=False, test_gpu=False, fix_permissions=False, auto_yes=False):
+    def run_patch(self, auto=False, notify_user=False, check_only=False, restore_mode=False, force=False, test_gpu=False, fix_permissions=False, auto_yes=False, skip_stability_wait=False):
+        self.last_auto_status = None
+        self.last_deferred_version = None
+
         if not self.is_installed():
-            print(f"[-] {self.name} is not installed at {self.app_path}.")
+            if not auto:
+                print(f"[-] {self.name} is not installed at {self.app_path}.")
+            self.last_auto_status = "not_installed"
             return 1
 
         if fix_permissions:
@@ -961,24 +1362,38 @@ class BaseBrowserPatcher:
             ok = self.grant_privacy_permissions(auto_yes=auto_yes)
             return 0 if ok else 1
 
-        if auto and not check_only and not restore_mode and not test_gpu:
-            # Wait for Finder DMG copies or background updaters to finish before inspecting/modifying
-            if not self._wait_for_bundle_stable():
+        if auto and not check_only and not restore_mode and not test_gpu and not force:
+            # Fast-path stat cache: avoids bundle walks and 300MB reads on periodic StartInterval checks
+            quick_ver = self.get_current_version()
+            if quick_ver and self._is_cached_patched(quick_ver):
+                self.last_auto_status = "cached_ok"
+                return 0
+            # Cache missed (new version, fresh install, or first run): wait for bundle writes to settle
+            if not skip_stability_wait and not self._wait_for_bundle_stable():
+                self.last_auto_status = "unstable"
                 return 0
 
         current_ver = self.get_current_version()
         if not current_ver:
-            print(f"[!] Error: Could not determine {self.name} version.")
+            print(f"[{format_timestamp()}] [!] Error: Could not determine {self.name} version.")
+            self.last_auto_status = "failed"
             return 1
 
-        print(f"\n{'='*60}")
-        print(f" [{self.name}] Target: {self.app_path} (v{current_ver})")
-        print(f"{'='*60}")
+        if auto:
+            print(f"\n[{format_timestamp()}] " + "=" * 40)
+            print(f" [{self.name}] Target: {self.app_path} (v{current_ver})")
+            print("=" * 60)
+        else:
+            print(f"\n{'='*60}")
+            print(f" [{self.name}] Target: {self.app_path} (v{current_ver})")
+            print(f"{'='*60}")
 
         if restore_mode:
             if not self.check_write_permissions(current_ver):
                 return 1
             success = self.restore(current_ver)
+            if success:
+                self._clear_patched_cache()
             return 0 if success else 1
 
         if test_gpu:
@@ -1005,6 +1420,7 @@ class BaseBrowserPatcher:
             is_patched = self.is_already_patched(current_ver)
             if is_patched:
                 print(f"[+] {self.name} {current_ver} is ALREADY patched.")
+                self._record_patched_cache(current_ver)
             else:
                 print(f"[-] {self.name} {current_ver} is NOT patched.")
             return 0 if is_patched else 1
@@ -1012,61 +1428,394 @@ class BaseBrowserPatcher:
         if not force:
             if self.is_already_patched(current_ver):
                 print(f"[+] {self.name} {current_ver} is ALREADY patched. Nothing to do (use --force to re-apply).")
+                self._record_patched_cache(current_ver)
+                self.clear_notifications()
+                self.last_auto_status = "already_patched"
                 return 0
             print(f"[!] Unpatched {self.name} detected ({current_ver})! Starting patch...")
 
         # 0. Guard against disrupting actively running processes of the same target version in background mode
-        running_versions = self.get_running_versions()
-        if current_ver in running_versions:
+        running_pids = self.get_running_pids(current_ver)
+        if running_pids:
             if auto:
-                print(f"[*] {self.name} {current_ver} is currently running. Skipping background patch to avoid disrupting active tabs.")
-                print(f"    Quit {self.name} (Cmd+Q) and re-run 'python3 patch.py {self.slug}' when convenient.")
+                print(f"[*] {self.name} {current_ver} is currently running. Deferring patch until it quits.")
+                print(f"    Quit {self.name} (Cmd+Q) and wait for the completion notification before reopening.")
+                if notify_user or auto:
+                    self.notify_once(
+                        "running_skip",
+                        f"{self.name} GPU Patch",
+                        f"{self.name} {current_ver} needs GPU patching. Quit {self.name} (Cmd+Q) and wait for the completion notification before reopening.",
+                        version=current_ver,
+                    )
+                self.last_auto_status = "deferred_running"
+                self.last_deferred_version = current_ver
                 return 0
             else:
                 print(f"[!] Warning: {self.name} {current_ver} is currently running. Quit and relaunch (Cmd+Q) after patching.")
 
-        # 1. Pre-flight write permission check before creating backups or modifying bundle
-        if not self.check_write_permissions(current_ver):
-            return 1
-
-        # 2. Validate & prepare all binary patches in memory BEFORE mutating anything on disk
-        patched_data = self.prepare_binary_patches(current_ver)
-        if patched_data is None:
-            print(f"[!] Aborting before modifying {self.name} (original app bundle and signature left untouched).")
-            return 1
-
-        # 3. Ensure Code Signing Certificate
-        self.ensure_certificate()
-
-        # 4. Backup original binaries
-        self.backup_original(current_ver)
-
-        # 5. Pre-patch hook (ANGLE dylibs)
-        self.pre_patch_hook(current_ver)
-
-        # 6. Write patched framework binary atomically
-        self._write_binary_atomically(current_ver, patched_data)
-
-        # 7. Install launcher
-        if not self.install_launcher(current_ver):
-            print(f"[!] Launcher installation failed for {self.name}. Rolling back...")
-            self.restore(current_ver)
-            return 1
-
-        # 8. Post-patch hook (preserves any older running version in Versions/)
-        self.post_patch_hook(current_ver)
-
-        # 9. Codesign
-        self.codesign(current_ver)
-
-        # 10. Verification & old backup pruning
-        sig_ok = self.verify_signature()
-        self.prune_old_backups(current_ver, keep=2)
-
-        if sig_ok:
-            if notify_user or auto:
-                notify(f"{self.name} GPU Patch", f"{self.name} {current_ver} has been patched successfully for your AMD GPU!")
+        # Acquire per-patcher mutation lock so concurrent manual and background runs never race
+        patch_lock = acquire_file_lock("patch.lock", blocking=not auto)
+        if patch_lock is None:
+            print(f"[*] Another patch operation is already in progress. Skipping {self.name} for now.")
+            self.last_auto_status = "busy"
             return 0
-        else:
-            print(f"[!] Codesign check returned warnings for {self.name}.")
-            return 0
+
+        try:
+            # Re-check after acquiring lock in case another process just patched it
+            if not force and self.is_already_patched(current_ver):
+                print(f"[+] {self.name} {current_ver} was already patched by another run.")
+                self._record_patched_cache(current_ver)
+                self.clear_notifications()
+                self.last_auto_status = "already_patched"
+                return 0
+
+            # 1. Pre-flight write permission check before creating backups or modifying bundle
+            if not self.check_write_permissions(current_ver):
+                self.last_auto_status = "failed"
+                if auto and notify_user:
+                    self.notify_once(
+                        "permission_denied",
+                        f"{self.name} GPU Patch Failed",
+                        f"Permission denied on {self.name}. Fix ownership with sudo chown -R $(whoami) \"{self.app_path}\".",
+                        version=current_ver,
+                    )
+                return 1
+
+            if auto and notify_user:
+                notify(
+                    f"{self.name} GPU Patch",
+                    f"Patching {self.name} {current_ver} in the background. Please wait for the completion notification before reopening.",
+                )
+
+            # 2. Validate & prepare all binary patches in memory BEFORE mutating anything on disk
+            patched_data = self.prepare_binary_patches(current_ver)
+            if patched_data is None:
+                print(f"[!] Aborting before modifying {self.name} (original app bundle and signature left untouched).")
+                self.last_auto_status = "failed"
+                if auto and notify_user:
+                    self.notify_once(
+                        "pattern_mismatch",
+                        f"{self.name} GPU Patch Failed",
+                        f"Binary patch patterns did not match {self.name} {current_ver}. Update the patcher and check chrome_macpro_gpu_patch.log.",
+                        version=current_ver,
+                    )
+                return 1
+
+            # 3. Ensure Code Signing Certificate
+            self.ensure_certificate()
+
+            # 4. Backup original binaries
+            self.backup_original(current_ver)
+
+            # 5. Pre-patch hook (ANGLE dylibs)
+            self.pre_patch_hook(current_ver)
+
+            # 6. Write patched framework binary atomically
+            self._write_binary_atomically(current_ver, patched_data)
+
+            # 7. Install launcher
+            if not self.install_launcher(current_ver):
+                print(f"[!] Launcher installation failed for {self.name}. Rolling back...")
+                self.restore(current_ver)
+                self.last_auto_status = "failed"
+                if auto and notify_user:
+                    self.notify_once(
+                        "launcher_failed",
+                        f"{self.name} GPU Patch Failed",
+                        f"Launcher build failed for {self.name} {current_ver}. Rolled back to original. Check chrome_macpro_gpu_patch.log.",
+                        version=current_ver,
+                    )
+                return 1
+
+            # 8. Post-patch hook (preserves any older running version in Versions/)
+            self.post_patch_hook(current_ver)
+
+            # 9. Codesign
+            self.codesign(current_ver)
+
+            # 10. Verification & old backup pruning
+            sig_ok = self.verify_signature()
+            self.prune_old_backups(current_ver, keep=2)
+
+            if sig_ok:
+                self._record_patched_cache(current_ver)
+                self.clear_notifications()
+                self.last_auto_status = "patched"
+                if notify_user or auto:
+                    if self.get_running_pids(current_ver):
+                        notify(
+                            f"{self.name} GPU Patch",
+                            f"{self.name} {current_ver} has been patched. Quit (Cmd+Q) and reopen it to activate hardware GPU acceleration.",
+                        )
+                    else:
+                        notify(
+                            f"{self.name} GPU Patch",
+                            f"{self.name} {current_ver} has been patched for hardware GPU acceleration. You can reopen it now.",
+                        )
+                return 0
+            else:
+                print(f"[!] Codesign check returned warnings for {self.name}.")
+                self.last_auto_status = "patched_warn"
+                if auto and notify_user:
+                    self.notify_once(
+                        "codesign_warn",
+                        f"{self.name} GPU Patch Warning",
+                        f"{self.name} {current_ver} patched, but codesign verification reported warnings. Check chrome_macpro_gpu_patch.log.",
+                        version=current_ver,
+                    )
+                return 0
+        finally:
+            release_file_lock(patch_lock)
+
+
+def wait_and_patch_deferred(
+    deferred_patchers,
+    all_targets,
+    notify_user=False,
+    max_wait=None,
+    rescan_interval=None,
+    discover_targets=None,
+):
+    """Waits with near-zero CPU for deferred running apps to exit, then patches them immediately.
+
+    Uses macOS kqueue (KQ_FILTER_PROC / KQ_NOTE_EXIT) when available, with a safe polling fallback.
+    Waits until all deferred apps exit (or are patched/uninstalled) with no blind restart gap,
+    periodically rescanning other apps (and newly installed browsers) every `rescan_interval` seconds
+    or immediately on SIGUSR1.
+    """
+    if not deferred_patchers:
+        return 0
+
+    if max_wait is None:
+        raw_wait = os.environ.get("CHROME_GPU_PATCH_WAIT_SECONDS", "").strip().lower()
+        if raw_wait and raw_wait not in ("none", "inf", "infinite"):
+            try:
+                max_wait = float(raw_wait)
+            except ValueError:
+                max_wait = None
+    if max_wait is not None and max_wait <= 0:
+        return 0
+
+    if rescan_interval is None:
+        try:
+            rescan_interval = float(os.environ.get("CHROME_GPU_PATCH_RESCAN_SECONDS", "300"))
+        except ValueError:
+            rescan_interval = 300.0
+    if rescan_interval <= 0:
+        rescan_interval = 300.0
+
+    current_targets = list(all_targets)
+    pending = {p.app_path: (p, getattr(p, "last_deferred_version", None)) for p in deferred_patchers}
+    stop_flag = {"stop": False, "rescan": False}
+
+    # Non-blocking self-pipe wakes kqueue/select immediately on SIGUSR1/SIGTERM/SIGINT (bypasses PEP 475 EINTR retry)
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False)
+    os.set_blocking(wake_w, False)
+
+    def _wake_pipe():
+        try:
+            os.write(wake_w, b"\x01")
+        except OSError:
+            pass
+
+    def _drain_pipe():
+        try:
+            while os.read(wake_r, 64):
+                pass
+        except OSError:
+            pass
+
+    prev_term = signal.getsignal(signal.SIGTERM)
+    prev_int = signal.getsignal(signal.SIGINT)
+    prev_usr1 = signal.getsignal(signal.SIGUSR1) if hasattr(signal, "SIGUSR1") else None
+
+    def _on_stop(signum, frame):
+        stop_flag["stop"] = True
+        _wake_pipe()
+
+    def _on_rescan(signum, frame):
+        stop_flag["rescan"] = True
+        _wake_pipe()
+
+    global _ACTIVE_WAKE_FN
+    prev_wake_fn = _ACTIVE_WAKE_FN
+    _ACTIVE_WAKE_FN = _wake_pipe
+    if consume_rescan_requested():
+        stop_flag["rescan"] = True
+
+    signal.signal(signal.SIGTERM, _on_stop)
+    signal.signal(signal.SIGINT, _on_stop)
+    if hasattr(signal, "SIGUSR1"):
+        signal.signal(signal.SIGUSR1, _on_rescan)
+
+    deadline = (time.monotonic() + max_wait) if max_wait is not None else None
+    next_rescan = time.monotonic() + rescan_interval
+    exit_code = 0
+
+    try:
+        while pending and not stop_flag["stop"]:
+            now = time.monotonic()
+            if deadline is not None and now >= deadline:
+                break
+
+            _drain_pipe()
+            if consume_rescan_requested():
+                stop_flag["rescan"] = True
+            if stop_flag["rescan"] or now >= next_rescan:
+                stop_flag["rescan"] = False
+                next_rescan = time.monotonic() + rescan_interval
+                if discover_targets is not None:
+                    try:
+                        current_targets = list(discover_targets())
+                    except Exception:
+                        pass
+                for other in current_targets:
+                    if other.app_path in pending:
+                        continue
+                    code = other.run_patch(auto=True, notify_user=notify_user)
+                    if getattr(other, "last_auto_status", None) == "deferred_running":
+                        pending[other.app_path] = (other, getattr(other, "last_deferred_version", None))
+                    elif code != 0:
+                        exit_code = code
+
+            watch_pid_map = {}
+            ready_now = []
+            for app_path, (patcher, target_ver) in list(pending.items()):
+                if not patcher.is_installed():
+                    pending.pop(app_path, None)
+                    continue
+                cur_ver = patcher.get_current_version()
+                if cur_ver and patcher._is_cached_patched(cur_ver):
+                    pending.pop(app_path, None)
+                    continue
+                check_ver = cur_ver or target_ver
+                all_pids, watch_pids = patcher.get_watch_pids(check_ver)
+                if not all_pids:
+                    ready_now.append((app_path, patcher, target_ver, cur_ver))
+                else:
+                    for pid in watch_pids:
+                        watch_pid_map[pid] = app_path
+
+            if not pending:
+                break
+
+            if ready_now:
+                # Brief pause so helper teardown finishes without adding a multi-second race window
+                time.sleep(0.3)
+                for app_path, patcher, orig_ver, cur_ver in ready_now:
+                    if stop_flag["stop"]:
+                        break
+                    check_ver = cur_ver or orig_ver
+                    if patcher.get_running_pids(check_ver):
+                        continue
+                    print(f"[{format_timestamp()}] [*] {patcher.name} exited. Applying deferred GPU patch...")
+                    same_ver = orig_ver is not None and cur_ver == orig_ver
+                    code = patcher.run_patch(
+                        auto=True,
+                        notify_user=notify_user,
+                        skip_stability_wait=same_ver,
+                    )
+                    if getattr(patcher, "last_auto_status", None) == "deferred_running":
+                        pending[app_path] = (patcher, getattr(patcher, "last_deferred_version", check_ver))
+                    else:
+                        pending.pop(app_path, None)
+                        if code != 0:
+                            exit_code = code
+                continue
+
+            now = time.monotonic()
+            if stop_flag["stop"]:
+                break
+            until_rescan = max(0.05, next_rescan - now)
+            if deadline is not None:
+                remaining = deadline - now
+                if remaining <= 0:
+                    break
+                wait_slice = min(remaining, until_rescan)
+            else:
+                wait_slice = until_rescan
+
+            used_kqueue = False
+            if hasattr(select, "kqueue") and hasattr(select, "KQ_FILTER_PROC"):
+                kq = None
+                try:
+                    kq = select.kqueue()
+                    # Watch self-pipe so signals wake kqueue immediately
+                    kq.control([
+                        select.kevent(
+                            wake_r,
+                            filter=select.KQ_FILTER_READ,
+                            flags=select.KQ_EV_ADD,
+                        )
+                    ], 0, 0)
+                    attached = 0
+                    pid_already_exited = False
+                    attach_failed = False
+                    for pid in list(watch_pid_map.keys()):
+                        try:
+                            ev = select.kevent(
+                                pid,
+                                filter=select.KQ_FILTER_PROC,
+                                flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                                fflags=select.KQ_NOTE_EXIT,
+                            )
+                            kq.control([ev], 0, 0)
+                            attached += 1
+                        except OSError as exc:
+                            if exc.errno == errno.ESRCH:
+                                pid_already_exited = True
+                            else:
+                                attach_failed = True
+                            break
+                    if pid_already_exited:
+                        continue
+                    if attached > 0 and not attach_failed:
+                        used_kqueue = True
+                        try:
+                            kq.control(None, max(1, attached + 1), wait_slice)
+                        except InterruptedError:
+                            pass
+                except OSError:
+                    used_kqueue = False
+                finally:
+                    if kq is not None:
+                        try:
+                            kq.close()
+                        except OSError:
+                            pass
+
+            if not used_kqueue:
+                slice_end = time.monotonic() + wait_slice
+                if deadline is not None:
+                    slice_end = min(deadline, slice_end)
+                while time.monotonic() < slice_end and not stop_flag["stop"] and not stop_flag["rescan"]:
+                    exited_any = False
+                    for pid in list(watch_pid_map.keys()):
+                        try:
+                            os.kill(pid, 0)
+                        except ProcessLookupError:
+                            exited_any = True
+                            break
+                        except PermissionError:
+                            pass
+                    if exited_any:
+                        break
+                    step = min(1.0, max(0.05, slice_end - time.monotonic()))
+                    try:
+                        select.select([wake_r], [], [], step)
+                    except (InterruptedError, OSError):
+                        pass
+    finally:
+        _ACTIVE_WAKE_FN = prev_wake_fn
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
+        if prev_usr1 is not None and hasattr(signal, "SIGUSR1"):
+            signal.signal(signal.SIGUSR1, prev_usr1)
+        for fd in (wake_r, wake_w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    return exit_code
