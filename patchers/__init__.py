@@ -10,6 +10,7 @@ from .thorium import ThoriumPatcher
 from .coccoc import CocCocPatcher
 from .vivaldi import VivaldiPatcher
 from .edge import EdgePatcher
+from .yandex import YandexPatcher
 from .electron import BaseElectronPatcher, VSCodePatcher, FigmaPatcher, ELECTRON_PATCHERS
 
 # Browsers supported in default / automatic 'all' sweep
@@ -25,7 +26,7 @@ AVAILABLE_PATCHERS = {
 }
 
 # Opt-in only applications (skipped by 'all')
-OPT_IN_PATCHERS = dict(ELECTRON_PATCHERS)
+OPT_IN_PATCHERS = {**ELECTRON_PATCHERS, "yandex": YandexPatcher}
 
 # All valid targets
 ALL_PATCHERS = {**AVAILABLE_PATCHERS, **OPT_IN_PATCHERS}
@@ -40,6 +41,7 @@ __all__ = [
     "CocCocPatcher",
     "VivaldiPatcher",
     "EdgePatcher",
+    "YandexPatcher",
     "BaseElectronPatcher",
     "VSCodePatcher",
     "FigmaPatcher",
