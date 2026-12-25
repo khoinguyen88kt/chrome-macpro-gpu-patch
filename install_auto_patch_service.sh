@@ -139,6 +139,9 @@ for slug, cls in OPT_IN_PATCHERS.items():
     ):
         add_path(os.path.join(p.app_path, "Contents/Info.plist"))
         add_path(os.path.join(p.app_path, "Contents/MacOS"))
+        add_path(os.path.join(p.app_path, "Contents/Frameworks"))
+        if getattr(p, "framework_name", ""):
+            add_path(p.versions_dir)
 
 if watch_paths:
     print("    <key>WatchPaths</key>")

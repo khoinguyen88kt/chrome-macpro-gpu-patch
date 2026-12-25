@@ -16,7 +16,7 @@ import os
 import re
 import struct
 import plistlib
-from .base import BaseBrowserPatcher
+from .base import BaseBrowserPatcher, record_opt_in_slug
 
 
 class YandexPatcher(BaseBrowserPatcher):
@@ -41,6 +41,26 @@ class YandexPatcher(BaseBrowserPatcher):
     )
     P2_APPLIED = re.compile(
         rb"\x84\xc0(?:\xeb.|\xe9....\x90)\x48\xb8\x09\x00\x00\x00\x03\x00",
+        re.DOTALL,
+    )
+    # M154: SharedImageFactory ctor stored texture_target_for_io_surfaces_
+    P3_APPLIED_M154 = re.compile(
+        rb"\xc7[\x80-\x87]\x50\x01\x00\x00\xf5\x84\x00\x00"
+    )
+    # M156+: SharedImageFactory passes GL_TEXTURE_2D directly to
+    # IOSurfaceImageBackingFactory (mov r9d, 0xde1 right before the call).
+    P3_APPLIED_M156 = re.compile(
+        rb"\x8b\x73.\x48\x89\xc7\x44\x89.\x4c\x89.\x4d\x89."
+        rb"\x41\xb9\xf5\x84\x00\x00\xe8"
+    )
+    # M156+: InitializeGpuModes() skips HARDWARE_GL on macOS
+    # (supports_gpu_mode_hardware_gl_ == false). With SkiaGraphite disabled
+    # this leaves only DISPLAY_COMPOSITOR/SOFTWARE_GL, and the GPU process is
+    # launched with --use-gl=disabled. This marker matches the patched check
+    # (the JNE after cmpb $1, supports_gpu_mode_hardware_gl_ is NOPed).
+    P4_APPLIED = re.compile(
+        rb"\x80\xbb....\x01\x90{6}"
+        rb"\xc7\x45.\x01\x00\x00\x00\x4d\x85\xf6\x74.",
         re.DOTALL,
     )
 
@@ -89,6 +109,13 @@ class YandexPatcher(BaseBrowserPatcher):
                 return False
             if not self.P2_APPLIED.search(data):
                 return False
+            if not (self.P3_APPLIED_M154.search(data) or
+                    self.P3_APPLIED_M156.search(data)):
+                return False
+            milestone = self.get_chromium_milestone()
+            if milestone is not None and milestone >= 156:
+                if not self.P4_APPLIED.search(data):
+                    return False
         except Exception:
             return False
         return True
@@ -97,6 +124,19 @@ class YandexPatcher(BaseBrowserPatcher):
         # Yandex statically links ANGLE. Do NOT inject the reference
         # libEGL.dylib / libGLESv2.dylib used by the Chrome patcher.
         print("[*] Yandex Framework links ANGLE statically; skipping dylib injection.")
+
+    def post_patch_hook(self, version):
+        super().post_patch_hook(version)
+        # Yandex is opt-in: remember that the user explicitly patched it so
+        # background --auto sweeps can re-apply the patch after future updates.
+        record_opt_in_slug(self.slug, enabled=True)
+
+    def restore(self, version):
+        restored = super().restore(version)
+        if restored:
+            # An explicit rollback also opts out of background re-patching.
+            record_opt_in_slug(self.slug, enabled=False)
+        return restored
 
     def get_patches(self, version):
         def patch_p1_allowed_gl(data: bytearray):
@@ -151,23 +191,37 @@ class YandexPatcher(BaseBrowserPatcher):
             return False
 
         def patch_p3_iosurface_target(data: bytearray):
-            # SharedImageFactory ctor:
-            #   texture_target_for_io_surfaces_(GL_TEXTURE_2D)
-            # The value is forwarded to IOSurfaceImageBackingFactory and then to
-            # IOSurfaceImageBacking. ANGLE's CGL backend always binds IOSurfaces
-            # as GL_TEXTURE_RECTANGLE, so 2D makes ScopedEGLSurfaceIOSurface
-            # reject the surface ("eglBindTexImage requires 2D, got: 3553").
-            p3_applied = re.compile(
-                rb"\xc7[\x80-\x87]\x50\x01\x00\x00\xf5\x84\x00\x00"
-            )
-            if p3_applied.search(data):
+            # SharedImageFactory passes GL_TEXTURE_2D (0xde1) to
+            # IOSurfaceImageBackingFactory, which forwards it to
+            # IOSurfaceImageBacking. ANGLE's CGL backend always binds
+            # IOSurfaces as GL_TEXTURE_RECTANGLE, so 2D makes
+            # ScopedEGLSurfaceIOSurface reject the surface
+            # ("eglBindTexImage requires 2D, got: 3553").
+            #
+            # M154: SharedImageFactory stored texture_target_for_io_surfaces_
+            #       (mov dword [reg+0x150], 0xde1)
+            # M156+: the field was removed and GL_TEXTURE_2D is passed as the
+            #       6th argument directly:
+            #       mov r9d, 0xde1; call IOSurfaceImageBackingFactory ctor
+            if self.P3_APPLIED_M154.search(data) or self.P3_APPLIED_M156.search(data):
                 print("[*] Patch 3 (SharedImage IOSurface target = GL_TEXTURE_RECTANGLE) is already applied.")
                 return True
 
-            p3_orig = re.compile(
+            p3_m154_orig = re.compile(
                 rb"(\xc7[\x80-\x87]\x50\x01\x00\x00)\xe1\x0d\x00\x00"
             )
-            m = p3_orig.search(data)
+            m = p3_m154_orig.search(data)
+            if m:
+                pos = m.start() + len(m.group(1))
+                data[pos:pos + 4] = b"\xf5\x84\x00\x00"
+                print(f"[+] Patch 3 (SharedImage IOSurface target = GL_TEXTURE_RECTANGLE) applied successfully at {hex(pos)}!")
+                return True
+
+            p3_m156_orig = re.compile(
+                rb"(\x8b\x73.\x48\x89\xc7\x44\x89.\x4c\x89.\x4d\x89."
+                rb"\x41\xb9)\xe1\x0d\x00\x00(\xe8)"
+            )
+            m = p3_m156_orig.search(data)
             if m:
                 pos = m.start() + len(m.group(1))
                 data[pos:pos + 4] = b"\xf5\x84\x00\x00"
@@ -177,8 +231,47 @@ class YandexPatcher(BaseBrowserPatcher):
             print("[!] Warning: Patch 3 (SharedImage IOSurface target = GL_TEXTURE_RECTANGLE) pattern not found!")
             return False
 
-        return [
+        def patch_p4_gpumode_hardware_gl(data: bytearray):
+            # Chromium M156+ sets supports_gpu_mode_hardware_gl_ = false on
+            # macOS. When SkiaGraphite is disabled (as the launcher does to
+            # avoid Graphite/Metal on legacy GPUs), InitializeGpuModes() no
+            # longer adds HARDWARE_GL to the fallback list. The browser then
+            # starts the GPU process for DISPLAY_COMPOSITOR with
+            # --use-gl=disabled and WebGL is unavailable.
+            #
+            # InitializeGpuModes():
+            #   cmpb $1, supports_gpu_mode_hardware_gl_(%rbx)
+            #   jne  skip_hardware_gl
+            #   movl $HARDWARE_GL(1), fallback_mode(%rbp)
+            #   testq %r14,%r14; je ...; movq ...
+            # NOP the JNE so HARDWARE_GL is always pushed before Graphite.
+            if self.P4_APPLIED.search(data):
+                print("[*] Patch 4 (GpuMode fallback to HARDWARE_GL) is already applied.")
+                return True
+
+            p4_orig = re.compile(
+                rb"\x80\xbb....\x01(\x0f\x85....)"
+                rb"\xc7\x45.\x01\x00\x00\x00\x4d\x85\xf6\x74.",
+                re.DOTALL,
+            )
+            m = p4_orig.search(data)
+            if m:
+                pos = m.start(1)
+                data[pos:pos + 6] = b"\x90" * 6
+                print(f"[+] Patch 4 (GpuMode fallback to HARDWARE_GL) applied successfully at {hex(pos)}!")
+                return True
+
+            print("[!] Warning: Patch 4 (GpuMode fallback to HARDWARE_GL) pattern not found!")
+            return False
+
+        patches = [
             ("Patch 1 (GetAllowedGLImplementation)", patch_p1_allowed_gl),
             ("Patch 2 (GetDisplayInitializationParams)", patch_p2_display_init),
             ("Patch 3 (SharedImage IOSurface target = GL_TEXTURE_RECTANGLE)", patch_p3_iosurface_target),
         ]
+        milestone = self.get_chromium_milestone()
+        if milestone is not None and milestone >= 156:
+            patches.append(
+                ("Patch 4 (GpuMode fallback to HARDWARE_GL)", patch_p4_gpumode_hardware_gl)
+            )
+        return patches
