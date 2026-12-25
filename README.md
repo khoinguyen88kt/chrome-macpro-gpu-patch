@@ -265,6 +265,16 @@ static const char *kInjectedFlags[] = {
   * **Root Cause**: Top-row compositor tiles cover both the masthead (search bar) and video thumbnails. Sub-texture updates (`glTexSubImage2D`) at 60 FPS cause texture cache and gamma/sRGB state bleeding into neighboring static UI pixels.
   * **Fix**: Forces full clean tile rasterization on damage, **eliminating search bar background flicker**.
 
+### Workaround: YouTube Shorts / Frosted-Glass Flickering ([#25](https://github.com/khoinguyen88kt/chrome-macpro-gpu-patch/issues/25))
+
+If you still see visual glitching or flickering in YouTube's top bar when previewing Shorts, it is caused by CSS `backdrop-filter` compositing on YouTube's frosted-glass header layer. A community workaround using **uBlock Origin** disables `backdrop-filter` on that element (thanks to [@stas-sl](https://github.com/stas-sl)):
+
+1. Open **uBlock Origin** → **Dashboard** → **My filters**.
+2. Add the following rule and click **Apply changes**:
+   ```text
+   www.youtube.com###frosted-glass.with-chipbar.ytd-app:style(backdrop-filter: none !important;)
+   ```
+
 ---
 
 ## ⚖️ Known Tradeoffs
@@ -414,6 +424,7 @@ A huge thank you to the community members who have contributed code, documentati
 - **[@cristo-rabani](https://github.com/cristo-rabani)** — Opera 141 / Chromium 158 Patch 3 root-cause report.
 - **[@bradbbot](https://github.com/bradbbot)** — Google Lens overlay corruption report and verification (Intel HD Graphics 6000).
 - **[@h2559](https://github.com/h2559)** — Microsoft Edge 159 dry-run analysis and support request.
+- **[@stas-sl](https://github.com/stas-sl)** — Community uBlock Origin filter workaround for YouTube Shorts frosted-glass flickering (#25).
 
 ---
 

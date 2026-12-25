@@ -249,6 +249,16 @@ static const char *kInjectedFlags[] = {
 * `--disable-accelerated-2d-canvas`: Ép thẻ `<canvas>` 2D của YouTube Ambient Mode chạy trên RAM CPU Skia, **xóa sạch 100% rác bộ đệm thumbnail cũ rò rỉ sau lưng video** mà không làm ảnh hưởng đến GPU 3D/Compositor.
 * `--disable-partial-raster`: Ép buộc vẽ nguyên vẹn toàn bộ tile mỗi khi có khung hình thay đổi, **loại bỏ hoàn toàn lỗi nhấp nháy / chớp sáng nền cạnh nút Search** khi rê chuột xem preview video.
 
+### Cách khắc phục tạm thời: Lỗi nhấp nháy thanh trên cùng trên YouTube Shorts ([#25](https://github.com/khoinguyen88kt/chrome-macpro-gpu-patch/issues/25))
+
+Nếu bạn vẫn gặp hiện tượng lỗi hiển thị / nhấp nháy ở thanh tiêu đề YouTube khi xem trước Shorts, nguyên nhân đến từ hiệu ứng CSS `backdrop-filter` trên lớp kính mờ (`frosted-glass`) của YouTube. Bạn có thể tắt riêng hiệu ứng này bằng **uBlock Origin** (cảm ơn [@stas-sl](https://github.com/stas-sl)):
+
+1. Mở **uBlock Origin** → **Bảng điều khiển (Dashboard)** → **Bộ lọc của tôi (My filters)**.
+2. Thêm dòng sau rồi nhấn **Áp dụng thay đổi (Apply changes)**:
+   ```text
+   www.youtube.com###frosted-glass.with-chipbar.ytd-app:style(backdrop-filter: none !important;)
+   ```
+
 ---
 
 ## 🔄 Khi Google Chrome Cập Nhật Thì Sao?
@@ -397,6 +407,7 @@ Xin gửi lời cảm ơn chân thành đến các thành viên cộng đồng �
 - **[@cristo-rabani](https://github.com/cristo-rabani)** — Báo cáo nguyên nhân gốc lỗi Patch 3 trên Opera 141 / Chromium 158.
 - **[@bradbbot](https://github.com/bradbbot)** — Báo cáo và xác minh lỗi Google Lens overlay trên Intel HD Graphics 6000.
 - **[@h2559](https://github.com/h2559)** — Phân tích dry-run và đề xuất hỗ trợ Microsoft Edge 159.
+- **[@stas-sl](https://github.com/stas-sl)** — Đóng góp filter uBlock Origin khắc phục tạm thời lỗi nhấp nháy thanh frosted-glass trên YouTube Shorts (#25).
 
 ---
 
