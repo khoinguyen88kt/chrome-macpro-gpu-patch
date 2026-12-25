@@ -14,6 +14,11 @@
 
 ---
 
+## Chrome 159 fork
+Changes Google Chrome only. Tested on a single Mac with Chrome 159.0.8154.113.
+Patch choices and launcher flags come from Browser-GPU-Terminal v14, shared on Reddit.
+The newer webcam, screen-share and rainbow/blur fixes are not applied to Chrome here.
+
 ## 📖 Overview
 
 > [!NOTE]
