@@ -16,7 +16,7 @@ import os
 import re
 import struct
 import plistlib
-from .base import BaseBrowserPatcher
+from .base import BaseBrowserPatcher, record_opt_in_slug
 
 
 class YandexPatcher(BaseBrowserPatcher):
@@ -60,7 +60,7 @@ class YandexPatcher(BaseBrowserPatcher):
     # (the JNE after cmpb $1, supports_gpu_mode_hardware_gl_ is NOPed).
     P4_APPLIED = re.compile(
         rb"\x80\xbb....\x01\x90{6}"
-        rb"\xc7\x45.\x01\x00\x00\x00\x4d\x85\xf6\x74\x33",
+        rb"\xc7\x45.\x01\x00\x00\x00\x4d\x85\xf6\x74.",
         re.DOTALL,
     )
 
@@ -89,20 +89,6 @@ class YandexPatcher(BaseBrowserPatcher):
             print("    Yandex uses a statically linked ANGLE; the GL whitelist is "
                   "patched directly in the framework binary.")
         return milestone
-
-    def get_executable_real(self):
-        """Path to the framework binary.
-
-        Used by patch.py's --auto opt-in scan and by
-        install_auto_patch_service.sh to add Yandex to the LaunchAgent
-        WatchPaths. Returns the framework binary so that a Yandex update
-        (new Versions/<ver> directory) makes the auto-patcher consider
-        Yandex even when the current version is not patched yet.
-        """
-        version = self.get_current_version()
-        if not version:
-            return ""
-        return self.get_framework_bin(version)
 
     def is_already_patched(self, version=None):
         if not version:
@@ -138,6 +124,19 @@ class YandexPatcher(BaseBrowserPatcher):
         # Yandex statically links ANGLE. Do NOT inject the reference
         # libEGL.dylib / libGLESv2.dylib used by the Chrome patcher.
         print("[*] Yandex Framework links ANGLE statically; skipping dylib injection.")
+
+    def post_patch_hook(self, version):
+        super().post_patch_hook(version)
+        # Yandex is opt-in: remember that the user explicitly patched it so
+        # background --auto sweeps can re-apply the patch after future updates.
+        record_opt_in_slug(self.slug, enabled=True)
+
+    def restore(self, version):
+        restored = super().restore(version)
+        if restored:
+            # An explicit rollback also opts out of background re-patching.
+            record_opt_in_slug(self.slug, enabled=False)
+        return restored
 
     def get_patches(self, version):
         def patch_p1_allowed_gl(data: bytearray):
@@ -252,7 +251,7 @@ class YandexPatcher(BaseBrowserPatcher):
 
             p4_orig = re.compile(
                 rb"\x80\xbb....\x01(\x0f\x85....)"
-                rb"\xc7\x45.\x01\x00\x00\x00\x4d\x85\xf6\x74\x33",
+                rb"\xc7\x45.\x01\x00\x00\x00\x4d\x85\xf6\x74.",
                 re.DOTALL,
             )
             m = p4_orig.search(data)
