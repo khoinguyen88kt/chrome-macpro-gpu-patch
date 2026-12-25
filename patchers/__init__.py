@@ -9,6 +9,7 @@ from .helium import HeliumPatcher
 from .thorium import ThoriumPatcher
 from .coccoc import CocCocPatcher
 from .vivaldi import VivaldiPatcher
+from .edge import EdgePatcher
 from .electron import BaseElectronPatcher, VSCodePatcher, FigmaPatcher, ELECTRON_PATCHERS
 
 # Browsers supported in default / automatic 'all' sweep
@@ -20,6 +21,7 @@ AVAILABLE_PATCHERS = {
     "thorium": ThoriumPatcher,
     "coccoc": CocCocPatcher,
     "vivaldi": VivaldiPatcher,
+    "edge": EdgePatcher,
 }
 
 # Opt-in only applications (skipped by 'all')
@@ -37,6 +39,7 @@ __all__ = [
     "ThoriumPatcher",
     "CocCocPatcher",
     "VivaldiPatcher",
+    "EdgePatcher",
     "BaseElectronPatcher",
     "VSCodePatcher",
     "FigmaPatcher",
