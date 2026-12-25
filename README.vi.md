@@ -1,9 +1,9 @@
 # Bản Vá Tăng Tốc Phần Cứng Chromium Cho GPU Mac Đời Cũ
-### Hỗ trợ Google Chrome, Brave, Opera, Vivaldi, Helium, Thorium & Cốc Cốc trên macOS Sequoia & Sonoma (OCLP)
+### Hỗ trợ Google Chrome, Microsoft Edge, Brave, Opera, Vivaldi, Helium, Thorium, Cốc Cốc & Yandex (opt-in) trên macOS Sequoia & Sonoma (OCLP)
 ### Tối ưu hóa cho Mac Pro 6,1 (Dual AMD FirePro D700 / D500 / D300) & Các dòng Mac Metal 1
 
 [![Platform](https://img.shields.io/badge/Nền_tảng-macOS%20Sequoia%20%7C%20Sonoma%20(OCLP)-blue.svg)](#)
-[![Trình duyệt](https://img.shields.io/badge/Trình_duyệt-Chrome%20%7C%20Brave%20%7C%20Opera%20%7C%20Vivaldi%20%7C%20Helium%20%7C%20Thorium%20%7C%20Cốc_Cốc-orange.svg)](#)
+[![Trình duyệt](https://img.shields.io/badge/Trình_duyệt-Chrome%20%7C%20Edge%20%7C%20Brave%20%7C%20Opera%20%7C%20Vivaldi%20%7C%20Helium%20%7C%20Thorium%20%7C%20Cốc_Cốc%20%7C%20Yandex-orange.svg)](#)
 [![Thiết bị](https://img.shields.io/badge/Thiết_bị-Mac%20Pro%206%2C1%20%7C%20Mac%20đời_cũ-lightgrey.svg)](#)
 [![Phiên bản](https://img.shields.io/badge/Phiên_bản-v1.7.2-brightgreen.svg)](https://github.com/khoinguyen88kt/chrome-macpro-gpu-patch/releases)
 [![Giấy phép](https://img.shields.io/badge/Giấy_phép-MIT-purple.svg)](LICENSE)
@@ -78,10 +78,12 @@ python3 patch.py
 
 # Hoặc chỉ vá một trình duyệt cụ thể:
 python3 patch.py chrome
+python3 patch.py edge
 python3 patch.py brave
 python3 patch.py opera
 python3 patch.py vivaldi
 python3 patch.py helium
+python3 patch.py yandex   # opt-in (ANGLE link tĩnh)
 ```
 *Script sẽ tự động tạo bản backup an toàn, quét và vá mã nhị phân Framework, biên dịch launcher C native và ký số lại toàn bộ bundle bằng `LocalCodeSigner`.*
 
@@ -90,6 +92,7 @@ python3 patch.py helium
 | :--- | :--- |
 | `python3 patch.py` | Tự động phát hiện và vá tất cả trình duyệt được hỗ trợ đã cài trên Mac. |
 | `python3 patch.py chrome` | Chỉ vá riêng Google Chrome. |
+| `python3 patch.py edge` | Chỉ vá riêng Microsoft Edge (tự strip `CSFlags` library-validation + pattern Edge 159+). |
 | `python3 patch.py brave` | Chỉ vá riêng Brave Browser. |
 | `python3 patch.py opera` | Chỉ vá riêng Opera Browser. |
 | `python3 patch.py vivaldi` | Chỉ vá riêng Vivaldi Browser. |
@@ -103,6 +106,7 @@ python3 patch.py helium
 | `python3 patch.py chrome --fix-permissions` | Tùy chọn: hỏi xác nhận và cấp quyền Camera & Microphone riêng cho Google Chrome (tạo bản sao lưu TCC.db). |
 | `python3 patch.py --restore all` | Khôi phục lại bản nhị phân sạch gốc từ backup cho mọi trình duyệt. |
 | `python3 patch.py --restore chrome` | Khôi phục lại Google Chrome gốc ban đầu từ backup. |
+| `python3 patch.py --restore edge` | Khôi phục lại Microsoft Edge gốc ban đầu từ backup. |
 | `python3 patch.py --restore brave` | Khôi phục lại Brave Browser gốc ban đầu từ backup. |
 | `python3 patch.py --restore opera` | Khôi phục lại Opera Browser gốc ban đầu từ backup. |
 | `python3 patch.py --restore vivaldi` | Khôi phục lại Vivaldi Browser gốc ban đầu từ backup. |
@@ -118,6 +122,8 @@ python3 patch.py helium
 | `python3 patch.py vscode --update-app` | Tự động kiểm tra API Microsoft, tải và cài đặt bản VS Code mới nhất, đồng thời tự động tái lập bản vá GPU. |
 | `./update_vscode.sh` | Script tiện ích gọi nhanh `python3 patch.py vscode --update-app`. |
 | `python3 patch.py --check vscode` | Kiểm tra xem Visual Studio Code đã được cài đặt wrapper shim hay chưa. |
+| `python3 patch.py yandex` | Opt-in: vá Yandex Browser (Chromium M154, ANGLE link tĩnh, không inject dylib). |
+| `python3 patch.py --restore yandex` | Khôi phục lại Yandex Browser gốc từ `~/.yandex_macpro_backups`. |
 | `python3 patch.py --restore vscode` | Khôi phục lại file thực thi gốc ban đầu của Visual Studio Code. |
 
 #### ⚙️ Lệnh Quản Trị Patcher:
@@ -355,6 +361,8 @@ chrome-macpro-gpu-patch/
 │   ├── opera.py                    # Module vá riêng cho Opera Browser (5 patterns + dylib inject)
 │   ├── helium.py                   # Module vá riêng cho Helium Browser (7 patterns + GL factory bypass)
 │   ├── thorium.py                  # Module vá riêng cho Thorium Browser (GPU cũ trên CPU AVX2)
+│   ├── edge.py                     # Module vá riêng cho Microsoft Edge (strip CSFlags + pattern Edge 159+)
+│   ├── yandex.py                   # Module opt-in vá Yandex Browser (ANGLE link tĩnh)
 │   └── electron/                   # Module vá ứng dụng Electron
 │       ├── __init__.py
 │       ├── base.py                 # Engine BaseElectronPatcher cốt lõi (wrapper shim, bảo toàn chữ ký)
@@ -364,6 +372,7 @@ chrome-macpro-gpu-patch/
 ├── opera_main.c                    # Bộ nạp Native C Launcher của Opera Browser
 ├── helium_main.c                   # Bộ nạp Native C Launcher của Helium Browser
 ├── thorium_main.c                  # Bộ nạp Native C Launcher của Thorium Browser
+├── yandex_main.c                   # Bộ nạp Native C Launcher của Yandex Browser
 ├── update_vscode.sh                # Script tự động cập nhật Visual Studio Code
 ├── setup_certificate.sh            # Script tự động tạo chứng thư số LocalCodeSigner vào Keychain
 ├── angle_dylibs/                   # Thư mục chứa dylib ANGLE sạch (libEGL.dylib, libGLESv2.dylib)
@@ -383,6 +392,11 @@ Xin gửi lời cảm ơn chân thành đến các thành viên cộng đồng �
 - **[@wolffcatskyy](https://github.com/wolffcatskyy)** — Nhận diện & báo cáo Chromium milestone, phân tích lịch sử milestone, tài liệu Các Đánh đổi Đã biết (Known Tradeoffs) và phản biện kiến trúc.
 - **[@Kayn2106](https://github.com/Kayn2106)** — Đề xuất hỗ trợ Helium Browser, thử nghiệm thực tế trên MacBook Pro 11,4 và kiểm chứng lỗi.
 - **[@duyn1412](https://github.com/duyn1412)** — Hỗ trợ Figma Desktop (Electron 44 / Chromium M152), launcher C native (`figma_main.c`) tương thích Keychain & N-API, và thử nghiệm thực tế trên iMac 14,2 (NVIDIA GeForce GTX 775M 2GB).
+- **[@MuntasirMalek](https://github.com/MuntasirMalek)** — Dịch vụ LaunchAgent độc lập, theo dõi thoát app bằng `kqueue`, khóa `flock`/`SIGUSR1` và cache fingerprint nhanh.
+- **[@skobec](https://github.com/skobec)** — Patcher opt-in cho Yandex Browser (Chromium M154, ANGLE link tĩnh) và launcher (`patchers/yandex.py`, `yandex_main.c`).
+- **[@cristo-rabani](https://github.com/cristo-rabani)** — Báo cáo nguyên nhân gốc lỗi Patch 3 trên Opera 141 / Chromium 158.
+- **[@bradbbot](https://github.com/bradbbot)** — Báo cáo và xác minh lỗi Google Lens overlay trên Intel HD Graphics 6000.
+- **[@h2559](https://github.com/h2559)** — Phân tích dry-run và đề xuất hỗ trợ Microsoft Edge 159.
 
 ---
 

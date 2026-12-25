@@ -1,9 +1,9 @@
 # Chromium Browsers Hardware Acceleration Patch for Legacy Mac GPUs
-### Supports Google Chrome, Brave, Opera, Vivaldi, Helium, Thorium & CocCoc on macOS Sequoia & Sonoma via OCLP
+### Supports Google Chrome, Microsoft Edge, Brave, Opera, Vivaldi, Helium, Thorium, CocCoc & Yandex (opt-in) on macOS Sequoia & Sonoma via OCLP
 ### Optimized for Mac Pro 6,1 (Dual AMD FirePro D700 / D500 / D300) & Legacy Metal 1 GPUs
 
 [![Platform](https://img.shields.io/badge/Platform-macOS%20Sequoia%20%7C%20Sonoma%20(OCLP)-blue.svg)](#)
-[![Browsers](https://img.shields.io/badge/Browsers-Chrome%20%7C%20Brave%20%7C%20Opera%20%7C%20Vivaldi%20%7C%20Helium%20%7C%20Thorium%20%7C%20CocCoc-orange.svg)](#)
+[![Browsers](https://img.shields.io/badge/Browsers-Chrome%20%7C%20Edge%20%7C%20Brave%20%7C%20Opera%20%7C%20Vivaldi%20%7C%20Helium%20%7C%20Thorium%20%7C%20CocCoc%20%7C%20Yandex-orange.svg)](#)
 [![Hardware](https://img.shields.io/badge/Hardware-Mac%20Pro%206%2C1%20%7C%20Legacy%20Macs-lightgrey.svg)](#)
 [![Release](https://img.shields.io/badge/Release-v1.7.2-brightgreen.svg)](https://github.com/khoinguyen88kt/chrome-macpro-gpu-patch/releases)
 [![License](https://img.shields.io/badge/License-MIT-purple.svg)](LICENSE)
@@ -78,10 +78,12 @@ python3 patch.py
 
 # Or patch a specific browser:
 python3 patch.py chrome
+python3 patch.py edge
 python3 patch.py brave
 python3 patch.py opera
 python3 patch.py vivaldi
 python3 patch.py helium
+python3 patch.py yandex   # opt-in (statically linked ANGLE)
 ```
 *The script will automatically create safe backups, scan and patch framework binaries, compile the optimized native C launcher, and re-sign the application bundle with `LocalCodeSigner`.*
 
@@ -90,6 +92,7 @@ python3 patch.py helium
 | :--- | :--- |
 | `python3 patch.py` | Auto-detects and patches all supported browsers installed on your Mac. |
 | `python3 patch.py chrome` | Patches Google Chrome only. |
+| `python3 patch.py edge` | Patches Microsoft Edge only (strips `CSFlags` library-validation + Edge 159+ patterns). |
 | `python3 patch.py brave` | Patches Brave Browser only. |
 | `python3 patch.py opera` | Patches Opera Browser only. |
 | `python3 patch.py vivaldi` | Patches Vivaldi Browser only. |
@@ -103,6 +106,7 @@ python3 patch.py helium
 | `python3 patch.py chrome --fix-permissions` | Opt-in: prompts and injects Camera & Microphone permissions for Google Chrome only (creates safety backup). |
 | `python3 patch.py --restore all` | Restores clean unpatched original binaries from backup for all browsers. |
 | `python3 patch.py --restore chrome` | Restores original unpatched Google Chrome from backup. |
+| `python3 patch.py --restore edge` | Restores original unpatched Microsoft Edge from backup. |
 | `python3 patch.py --restore brave` | Restores original unpatched Brave Browser from backup. |
 | `python3 patch.py --restore opera` | Restores original unpatched Opera from backup. |
 | `python3 patch.py --restore vivaldi` | Restores original unpatched Vivaldi Browser from backup. |
@@ -118,6 +122,8 @@ python3 patch.py helium
 | `python3 patch.py vscode --update-app` | Checks Microsoft API, downloads and installs the latest stable VS Code release, and automatically reapplies the GPU patch. |
 | `./update_vscode.sh` | Convenience wrapper script executing `python3 patch.py vscode --update-app`. |
 | `python3 patch.py --check vscode` | Checks if Visual Studio Code wrapper shim is active. |
+| `python3 patch.py yandex` | Opt-in: patches Yandex Browser (Chromium M154, statically linked ANGLE; no dylib injection). |
+| `python3 patch.py --restore yandex` | Restores original unpatched Yandex Browser from `~/.yandex_macpro_backups`. |
 | `python3 patch.py --restore vscode` | Restores original unpatched Visual Studio Code executable. |
 
 #### ⚙️ Patcher Management:
@@ -372,6 +378,8 @@ chrome-macpro-gpu-patch/
 │   ├── opera.py                    # Opera Browser patcher module (5 patterns + dylib inject)
 │   ├── helium.py                   # Helium Browser patcher module (7 patterns + GL factory bypass)
 │   ├── thorium.py                  # Thorium Browser patcher module (AVX2-capable legacy GPUs)
+│   ├── edge.py                     # Microsoft Edge patcher module (CSFlags strip + Edge 159+ patterns)
+│   ├── yandex.py                   # Yandex Browser opt-in patcher module (statically linked ANGLE)
 │   └── electron/                   # Modular Electron patchers
 │       ├── __init__.py
 │       ├── base.py                 # BaseElectronPatcher engine (wrapper shim, signature preserving)
@@ -381,6 +389,7 @@ chrome-macpro-gpu-patch/
 ├── opera_main.c                    # Opera Browser native C launcher (flag injection)
 ├── helium_main.c                   # Helium Browser native C launcher (flag injection)
 ├── thorium_main.c                  # Thorium Browser native C launcher (flag injection)
+├── yandex_main.c                   # Yandex Browser native C launcher (flag injection)
 ├── update_vscode.sh                # Visual Studio Code automated updater script
 ├── setup_certificate.sh            # Script to create and install LocalCodeSigner certificate
 ├── angle_dylibs/                   # Pre-extracted clean ANGLE dylibs (libEGL.dylib, libGLESv2.dylib)
@@ -400,6 +409,11 @@ A huge thank you to the community members who have contributed code, documentati
 - **[@wolffcatskyy](https://github.com/wolffcatskyy)** — Chromium milestone detection & reporting, milestone history analysis, Known Tradeoffs documentation, and architectural reviews.
 - **[@Kayn2106](https://github.com/Kayn2106)** — Helium browser support request, real-world MacBook Pro 11,4 testing, and bug verification.
 - **[@duyn1412](https://github.com/duyn1412)** — Figma Desktop (Electron 44 / Chromium M152) support, native C launcher (`figma_main.c`) for Keychain & N-API compatibility, and real-world iMac 14,2 (NVIDIA GeForce GTX 775M 2GB) testing.
+- **[@MuntasirMalek](https://github.com/MuntasirMalek)** — Self-contained LaunchAgent service, `kqueue` exit watcher, `flock`/`SIGUSR1` coordination, and fast fingerprint caching.
+- **[@skobec](https://github.com/skobec)** — Yandex Browser (Chromium M154, statically linked ANGLE) opt-in patcher and launcher (`patchers/yandex.py`, `yandex_main.c`).
+- **[@cristo-rabani](https://github.com/cristo-rabani)** — Opera 141 / Chromium 158 Patch 3 root-cause report.
+- **[@bradbbot](https://github.com/bradbbot)** — Google Lens overlay corruption report and verification (Intel HD Graphics 6000).
+- **[@h2559](https://github.com/h2559)** — Microsoft Edge 159 dry-run analysis and support request.
 
 ---
 
